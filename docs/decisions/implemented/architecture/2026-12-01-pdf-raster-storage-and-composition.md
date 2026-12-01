@@ -39,7 +39,13 @@ runner 对多次前进/回看的阶段逐段累计，排除暂停和结束等待
 
 手动生命周期检查增加独立旧分配/复制路径的像素对照，涵盖整页/区域、72/144/384 DPI、旋转/CropBox、颜色、透明 PDF 内容、provider 销毁后读取、共享图像 dark mode 分离。合成检查覆盖 DPR 1/1.25/1.5/2 的到达、定时前移动、反向移动、全局失效，以及完全覆盖/部分覆盖/透明覆盖的像素和绘制次数。测试只加入已有手动入口，不阻止构建包上传。
 
-Node 工具检查 9/9 通过；重新计算原 Step4/Step5 共 60 份单次往返报告，指标保持一致。PowerShell 脚本语法检查通过，对照脚本的成功、编译失败、超范围拒绝三种模拟均保持候选和源码内容，参考来源正确。笔记结构、链接、格式及归档校验通过。本地有通用 C++ 编译器，但没有 Qt/MuPDF SDK，原生编译和新增像素检查未执行；尚无本次候选的 Surface 性能数据。不能将代码检查或工作量减少等同于实际加速倍数。
+Node 工具检查 9/9 通过；重新计算原 Step4/Step5 共 60 份单次往返报告，指标保持一致。PowerShell 脚本语法检查通过，对照脚本的成功、编译失败、超范围拒绝三种模拟均保持候选和源码内容，参考来源正确。笔记结构、链接、格式及归档校验通过。
+
+实现提交 `75a2b35` 只触发一次 [Actions](https://github.com/Starfallan/SpeedyNote/actions/runs/46595886393)，x86_64/ARM64 均完成候选、参考编译和上传。下载后的 x86_64 在 100%/125%/150%/200% 手动执行，各为 602/602、diagnostics 为空。候选 SHA256 为 `5a5fd1bfa1ec0357bf7a7ae8c41644ce7430f9515c2830d72e8e46bed94d4cca`，同包 Step5 参考为 `984eca9583e138068ed34a3063bcba139f1b64074a06b4fa148fdaa56e537db8`。原始功能报告位于 `out/pdf-benchmark/step6-package-check`。没有在 Actions 执行这些功能测试。
+
+开发机 i5-8250U、DPR 1.25 的配对试测共 28 次成功，正式比较条件一致。文本滚动各 3 次：CPU 中位数 -17.5%、Paint P99 -9.9%、RSS -5.9%，内容缺失均为 0。暗色矢量移动各 3 次：CPU -33.6%、Paint P99 -28.6%、RSS -8.7%，渲染调用中位数 22 → 21，工作量也变化。高倍手指阅读初次 3 对 CPU +8.1%，追加 5 对为 -7.3%；保留全部 8 对后 CPU +1.9%（小于观测 MAD）、Paint P99 -8.4%、RSS -7.3%。高倍阅读 CPU 暂无稳定收益，未把追加测试单独作为最终结论。详细范围与原始结果见 `out/pdf-benchmark/step6-local-summary.md` 及同目录 JSON。
+
+这些是少量本机观测，没有证明统计显著性，也没有证明整体十倍提升。Surface、真实 PDF 正常阅读/回看、笔输入与加载并行、功耗及 ARM64 运行期仍未验证。本地没有 Qt/MuPDF SDK，原生编译依靠这一次 Actions；不能将本机功能通过解释为目标设备性能达标。
 
 API 依据为 MuPDF 官方 [pixmap.h](https://github.com/ArtifexSoftware/mupdf/blob/1.28.0/include/mupdf/fitz/pixmap.h)、[pixmap.c](https://github.com/ArtifexSoftware/mupdf/blob/1.28.0/source/fitz/pixmap.c)，Qt 官方 [QImage 格式说明源码](https://github.com/qt/qtbase/blob/v6.8.3/src/gui/image/qimage.cpp)、[QPixmap 移动输入说明](https://github.com/qt/qtbase/blob/v6.8.3/src/gui/image/qpixmap.cpp)。
 

@@ -153,7 +153,9 @@ node benchmarks/pdf/bench.mjs run --exe ./speedynote.exe --suite out/pdf-benchma
 
 ## 比较候选改动
 
-当前 Step6 候选保持一页／一屏预取，减少 MuPDF 到 Qt 的整图复制、手势结果到达时的整屏合成，以及完全被后续不透明缓存覆盖的重复绘制。目标是正常阅读和回看的 CPU、内存与绘制耗时；没有降低 DPI、增大预取范围或增加线程。原生编译、像素验证和目标设备性能尚未验证，不能宣称十倍提速。
+当前 Step6 候选保持一页／一屏预取，减少 MuPDF 到 Qt 的整图复制、手势结果到达时的整屏合成，以及完全被后续不透明缓存覆盖的重复绘制。目标是正常阅读和回看的 CPU、内存与绘制耗时；没有降低 DPI、增大预取范围或增加线程。`75a2b35` 已通过一次 Actions 的 x86_64/ARM64 编译，下载后 x86_64 四种缩放手动检查各 602/602。目标设备性能仍待验证，不能宣称十倍提速。
+
+开发机 i5-8250U、DPR 1.25 的少量配对观测：文本滚动 CPU -17.5%，暗色矢量移动 -33.6%，高倍手指阅读 CPU 结果波动（合并 8 对为 +1.9%），三者 RSS 约 -6% 至 -9%。全部 28 次成功、比较条件一致；这不代表 Surface 达到相同收益。原始测量与限制见[像素存储与合成记录](../../docs/decisions/implemented/architecture/2026-12-01-pdf-raster-storage-and-composition.md)。
 
 Actions 的 `pdf_benchmark=true` 加 `pdf_pan_reference=true` 在同一次构建中提供 `speedynote.exe` 和 **`speedynote-step5.exe`**，后者恢复 `39ad6a0` 的应用代码并使用相同测量代码、编译参数和 DLL。来源记在 `step5-reference-build.json`。不要从旧解压目录拿 `speedynote.exe` 作正式对照；库版本可能已经变化。对照构建失败仍保留候选，记录 `step5-reference-error.txt`，Actions 不执行 PDF 生命周期测试。
 

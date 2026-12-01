@@ -469,17 +469,123 @@ class PdfRenderLifecycleTests {
         view.setDocument(nullptr);
     }
 
+    static void addEdgelessPanContent(Document& document, Document::TileCoord coord) {
+        Page* tile = document.getOrCreateTile(coord.first, coord.second);
+        VectorStroke stroke;
+        stroke.color = QColor(180, 20, 110, 140);
+        stroke.baseThickness = 9;
+        stroke.points = {{QPointF(20, 60), 1.0, 0}, {QPointF(900, 980), 1.0, 0}};
+        stroke.updateBoundingBox();
+        tile->layer(0)->addStroke(stroke);
+        auto text = std::make_unique<TextBoxObject>();
+        text->position = QPointF(900, 900); // Extends into the neighbouring tile.
+        text->size = QSizeF(220, 160);
+        text->text = QStringLiteral("Edgeless pan\nText and alpha");
+        text->backgroundColor = QColor(230, 170, 40, 100);
+        text->layerAffinity = 0;
+        document.updateMaxObjectExtent(text.get());
+        tile->addObject(std::move(text));
+        auto image = std::make_unique<ImageObject>();
+        QPixmap swatch(32, 32);
+        swatch.fill(Qt::green);
+        image->setPixmap(swatch);
+        image->position = QPointF(80, 80);
+        image->size = QSizeF(32, 32);
+        tile->addObject(std::move(image));
+        document.markTileDirty(coord);
+    }
+
+    static void edgelessLivePan(Checks& c) {
+        QTemporaryDir temporary;
+        auto saved = Document::createNew("Edgeless live pan", Document::Mode::Edgeless);
+        saved->defaultBackgroundType = Page::BackgroundType::Grid;
+        saved->defaultGridSpacing = 19;
+        const Document::TileCoord targetTile{4, 3};
+        addEdgelessPanContent(*saved, targetTile);
+        const QString bundle = temporary.filePath("pan.snb");
+        const bool written = temporary.isValid() && saved->saveBundle(bundle);
+        c.check(written, "saves edgeless ink, text and image for cold pan check");
+        if (!written) return;
+        auto document = Document::loadBundle(bundle);
+        c.check(document && document->isLazyLoadEnabled(), "reopens edgeless bundle with lazy loading");
+        if (!document) return;
+        DocumentViewport view;
+        view.setAttribute(Qt::WA_DontShowOnScreen);
+        view.show();
+        prepare(view, document.get());
+        c.check(!document->isTileLoaded(targetTile), "destination tile is cold before the gesture");
+        view.beginPanGesture();
+        const QPointF target(targetTile.first * Document::EDGELESS_TILE_SIZE,
+                             targetTile.second * Document::EDGELESS_TILE_SIZE);
+        view.updatePanGesture(target - view.m_gesture.targetPan);
+        view.m_gestureTimeoutTimer->stop(); // Never let a timeout imitate live loading.
+        c.check(view.m_panOffset == target && view.m_focusCacheSuspended && view.m_scrollActive
+                && !view.m_focusRebuildTimer->isActive() && !view.m_scrollSettleTimer->isActive(),
+                "edgeless held pan follows demand without focus rebuild or settle housekeeping");
+        const QImage presented = view.grabOpaqueViewport().toImage();
+        c.check(document->isTileLoaded(targetTile)
+                && view.m_gesture.activeType == DocumentViewport::ViewportGestureState::Pan,
+                "cold edgeless tile loads during paint without releasing the gesture");
+        const qreal dpr = view.m_gesture.frameDevicePixelRatio;
+        c.check(presented.pixelColor(qRound(96 * dpr), qRound(96 * dpr)) == QColor(Qt::green),
+                "newly loaded image is visible in the held widget frame");
+        c.compareImages(panFrameImage(view), canvasImage(view, dpr),
+                QStringLiteral("cold edgeless full-frame replacement matches normal composition"));
+        const int knownTiles = document->allKnownTileCoords().size();
+        view.updatePanGesture(QPointF(-8000, -8000));
+        view.grabOpaqueViewport();
+        c.check(document->allKnownTileCoords().size() == knownTiles,
+                "panning into empty negative space does not create document tiles");
+        view.setDarkMode(true);
+        c.check(view.m_panFrameTimer->isActive() && view.m_gesture.panFrameDirty,
+                "edgeless stationary content invalidation schedules refresh");
+        c.check(waitUntil([&] {
+            if (view.m_gesture.panFrameRefreshDue) view.grabOpaqueViewport();
+            return !view.m_gesture.panFrameDirty;
+        }) && view.m_gesture.activeType == DocumentViewport::ViewportGestureState::Pan,
+                "stationary edgeless refresh completes while the finger remains held");
+        view.updatePanGesture(target - view.m_gesture.targetPan);
+        view.grabOpaqueViewport();
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(96, 96), QPointF(96, 96),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        // Conversion is the shared pre-hit-test transition used by drawing.
+        view.mouseToPointerEvent(&press, PointerEvent::Press);
+        c.check(!view.m_gesture.isActive() && view.m_panOffset == target
+                && !view.m_panFrameTimer->isActive(),
+                "pointer press commits edgeless pan before drawing hit testing");
+        c.check(waitUntil([&] { return !view.m_focusCacheSuspended && !view.m_scrollActive; }),
+                "edgeless release restores settled rendering");
+        view.beginPanGesture();
+        view.updatePanGesture(QPointF(10, 10));
+        view.hide();
+        c.check(!view.m_gesture.isActive() && !view.m_panFrameTimer->isActive(),
+                "hiding cancels edgeless snapshot refresh");
+        view.show();
+        view.beginPanGesture();
+        view.updatePanGesture(QPointF(10, 10));
+        view.setDocument(nullptr);
+        c.check(!view.m_gesture.isActive() && !view.m_panFrameTimer->isActive(),
+                "document switch cancels edgeless snapshot refresh");
+    }
+
 #ifdef SPEEDYNOTE_PDF_BENCHMARK
-    static void panCircularStorage(const QString& path, Checks& c) {
+    static void panCircularStorage(const QString& path, Checks& c, bool edgeless = false) {
         struct LinearSink final : PdfBenchmark::PaintSink {
             void pdfDraw(const QRectF&, qreal) override {}
             void panFrameBegin(const QPoint&, const QRegion&, qreal) override {}
             void panFrameEnd() override {}
             bool linearPanFrame() const override { return true; }
         } linearSink;
-        auto document = open(path, c);
+        auto document = edgeless
+            ? Document::createNew("Edgeless circular pan", Document::Mode::Edgeless) : open(path, c);
         if (!document) return;
-        for (int i = 0; i < document->pageCount(); ++i) {
+        if (edgeless) {
+            document->defaultBackgroundType = Page::BackgroundType::Grid;
+            document->defaultGridSpacing = 19;
+            addEdgelessPanContent(*document, {0, 0});
+            addEdgelessPanContent(*document, {-1, -1});
+        }
+        for (int i = 0; !edgeless && i < document->pageCount(); ++i) {
             document->page(i)->backgroundType = Page::BackgroundType::Grid;
             document->page(i)->gridSpacing = 19;
         }
@@ -488,25 +594,33 @@ class PdfRenderLifecycleTests {
         object->size = QSizeF(480, 180);
         object->text = QStringLiteral("Wrapped snapshot: text, alpha and borders\n0123456789");
         object->backgroundColor = QColor(230, 170, 40, 100);
-        document->page(0)->addObject(std::move(object));
+        if (!edgeless) document->page(0)->addObject(std::move(object));
         VectorStroke stroke;
         stroke.color = QColor(180, 20, 110, 140);
         stroke.baseThickness = 9;
         stroke.points = {{QPointF(40, 120), 1.0, 0}, {QPointF(530, 260), 1.0, 0}};
         stroke.updateBoundingBox();
-        document->page(0)->layer(0)->addStroke(stroke);
+        if (!edgeless) document->page(0)->layer(0)->addStroke(stroke);
 
         DocumentViewport circular, linear;
         prepare(circular, document.get());
         prepare(linear, document.get());
         linear.m_pdfBenchmarkSink = &linearSink;
-        for (bool dark : {false, true}) for (qreal dpr : {1.0, 1.25, 1.5, 2.0}) {
+        const QVector<qreal> zooms = edgeless ? QVector<qreal>{1.0, 6.0} : QVector<qreal>{1.0};
+        for (qreal zoom : zooms) for (bool dark : {false, true}) for (qreal dpr : {1.0, 1.25, 1.5, 2.0}) {
             for (auto* view : {&circular, &linear}) {
                 view->resize(643, 361); // Fractional DPR produces non-integral logical frame edges.
+                view->setZoomLevel(zoom);
                 view->setDarkMode(dark);
-                view->m_panOffset = view->pagePosition(0) + QPointF(10, 10);
+                view->m_panOffset = edgeless ? QPointF(850, 850) : view->pagePosition(0) + QPointF(10, 10);
                 view->m_scrollActive = true;
                 view->m_focusCacheSuspended = true;
+                if (edgeless && zoom == 6.0) {
+                    c.check(view->chooseRenderTier(QSizeF(Document::EDGELESS_TILE_SIZE,
+                            Document::EDGELESS_TILE_SIZE), view->visibleRect(), nullptr)
+                                == VectorLayer::RenderTier::Direct,
+                            "high-zoom edgeless pan uses direct strokes instead of rebuilding focus caches");
+                }
                 const QPixmap frame = QPixmap::fromImage(canvasImage(*view, dpr));
                 auto& gesture = view->m_gesture;
                 gesture.activeType = DocumentViewport::ViewportGestureState::Pan;
@@ -522,7 +636,8 @@ class PdfRenderLifecycleTests {
             // and return. The linear path is an independent pixel arrangement.
             for (const QPointF travel : {QPointF(.1, .2), QPointF(7.3, 15.7), QPointF(200.1, 90.3),
                     QPointF(-19.7, -11.3), QPointF(300, 270), QPointF(630.1, 359.7),
-                    QPointF(645, 364), QPointF(400, 1100), QPointF(-700, -800),
+                    QPointF(645, 364), QPointF(400, 1100),
+                    edgeless ? QPointF(-1700, -1800) : QPointF(-700, -800),
                     QPointF(95.3, 150.7), QPointF(4.7, 8.3), QPointF(0, 0)}) {
                 for (auto* view : {&circular, &linear}) {
                     view->updatePanGesture(origin + travel - view->m_gesture.targetPan);
@@ -538,9 +653,18 @@ class PdfRenderLifecycleTests {
                     view->refreshPanFrame(true);
                 }
                 c.compareImages(panFrameImage(circular), panFrameImage(linear),
-                    QStringLiteral("circular vs linear pan: DPR %1 dark %2 step %3").arg(dpr).arg(dark).arg(step));
+                    QStringLiteral("circular vs linear pan: edgeless %1 zoom %2 DPR %3 dark %4 step %5")
+                        .arg(edgeless).arg(zoom).arg(dpr).arg(dark).arg(step));
                 c.check(circular.m_gesture.cachedFrame.size() == originalSize,
                         "circular snapshot retains exactly the original pixel dimensions");
+                if (edgeless && step == 8) {
+                    const QPointF demand = circular.m_panOffset;
+                    circular.m_panOffset = circular.m_gesture.startPan;
+                    c.compareImages(panFrameImage(circular), canvasImage(circular, dpr),
+                        QStringLiteral("negative edgeless full replacement: zoom %1 DPR %2 dark %3")
+                            .arg(zoom).arg(dpr).arg(dark));
+                    circular.m_panOffset = demand;
+                }
                 ++step;
             }
             for (auto* view : {&circular, &linear}) {
@@ -1264,7 +1388,9 @@ public:
         panLocalDamage(pdfPath, c);
 #ifdef SPEEDYNOTE_PDF_BENCHMARK
         panCircularStorage(pdfPath, c);
+        panCircularStorage(pdfPath, c, true);
 #endif
+        edgelessLivePan(c);
         tileOverdraw(pdfPath, c);
         rasterOwnership(pdfPath, c);
         textClipPreservation(c);

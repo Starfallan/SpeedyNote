@@ -3470,17 +3470,14 @@ void DocumentViewport::paintEvent(QPaintEvent* event)
             QPointF panDeltaDoc = m_gesture.targetPan - m_gesture.startPan;
             QPointF panDeltaPixels = panDeltaDoc * m_gesture.startZoom * -1.0;  // Negate: pan offset increase = viewport moves opposite
 
-            // The paged snapshot was updated to this physical-pixel pose before
+            // The snapshot was updated to this physical-pixel pose before
             // opening the widget painter. Do not expose a fractional grey seam.
-            if (m_document && !m_document->isEdgeless()) {
+            if (m_document) {
                 const QPointF total = (m_gesture.panFrameOrigin - m_gesture.targetPan)
                     * (m_gesture.startZoom * dpr);
                 panDeltaPixels = QPointF(QPoint(qRound(total.x()), qRound(total.y()))
                     - m_gesture.panFramePixelOffset) / dpr;
             }
-            
-            // Edgeless gestures still use the original translated snapshot;
-            // paged gestures share the integer displacement used by scroll().
             
             // Clear only what the shifted frame won't cover.
             fillBackgroundAround(painter, QRectF(panDeltaPixels, logicalSize));
@@ -3489,7 +3486,7 @@ void DocumentViewport::paintEvent(QPaintEvent* event)
 #ifdef SPEEDYNOTE_PDF_BENCHMARK
                 PdfBenchmark::PanSample sample(m_pdfBenchmarkSink, PdfBenchmark::PanStage::Present);
 #endif
-                if (m_document && !m_document->isEdgeless()) drawPanFrame(painter);
+                if (m_document) drawPanFrame(painter);
                 else painter.drawPixmap(panDeltaPixels, m_gesture.cachedFrame);
             }
 #ifdef SPEEDYNOTE_PDF_BENCHMARK
@@ -5387,12 +5384,12 @@ void DocumentViewport::beginPanGesture()
     // Store device pixel ratio for correct positioning on high-DPI displays
     m_gesture.frameDevicePixelRatio = m_gesture.cachedFrame.devicePixelRatio();
 
-    if (m_document && !m_document->isEdgeless()) {
+    if (m_document) {
         m_scrollActive = true;
         m_scrollSettleTimer->stop();
         m_focusCacheSuspended = true;
         m_focusRebuildTimer->stop();
-        preloadPdfCache();
+        if (!m_document->isEdgeless()) preloadPdfCache();
     }
     
     // Grab keyboard focus to receive keyReleaseEvent when modifier is released
@@ -5413,9 +5410,11 @@ void DocumentViewport::updatePanGesture(QPointF panDelta)
     // Accumulate pan offset (additive)
     m_gesture.targetPan += panDelta;
 
+    // Both document modes render newly exposed strips at the current pose.
+    // Edgeless tiles are loaded on demand by renderEdgelessMode().
+    if (m_document) m_panOffset = m_gesture.targetPan;
     if (m_document && !m_document->isEdgeless()) {
         notePdfPan(panDelta);
-        m_panOffset = m_gesture.targetPan;
         m_failedPdfRequests.clear();
         discardOffscreenPdfRequest();
         preloadPdfCache();
@@ -5444,7 +5443,7 @@ void DocumentViewport::resetViewportGesture()
 void DocumentViewport::schedulePanFrameRefresh(bool contentChanged)
 {
     if (m_gesture.activeType != ViewportGestureState::Pan
-        || !m_document || m_document->isEdgeless()) return;
+        || !m_document) return;
     m_gesture.panFrameDirty |= contentChanged;
     if (!m_gesture.panFrameRefreshDue && !m_panFrameTimer->isActive())
         m_panFrameTimer->start();
@@ -5454,7 +5453,7 @@ void DocumentViewport::refreshPanFrame(bool includeContent)
 {
     if (includeContent) m_gesture.panFrameRefreshDue = false;
     if (m_gesture.activeType != ViewportGestureState::Pan
-        || m_gesture.cachedFrame.isNull() || !m_document || m_document->isEdgeless()) return;
+        || m_gesture.cachedFrame.isNull() || !m_document) return;
 
     const qreal dpr = m_gesture.frameDevicePixelRatio;
     const qreal scale = m_gesture.startZoom * dpr;
@@ -5602,7 +5601,7 @@ void DocumentViewport::endPanGesture()
     
     // Apply final pan
     m_panOffset = finalPan;
-    if (m_document && !m_document->isEdgeless()) {
+    if (m_document) {
         m_focusCacheSuspended = true;
         m_focusRebuildTimer->start(150);
         onScrollActivity();
@@ -21662,6 +21661,10 @@ void DocumentViewport::dispatchTileLayer(QPainter& painter, VectorLayer* layer,
     QRectF focusRect;
     const VectorLayer::RenderTier tier =
         chooseRenderTier(tileSize, tileLocalVp, &focusRect);
+    // During a live pan only the exposed strip needs fresh stroke geometry.
+    // Match paged rendering: the painter clip is already in tile-local units.
+    if (tier == VectorLayer::RenderTier::Direct && painter.hasClipping())
+        focusRect = focusRect.intersected(painter.clipBoundingRect());
 
     if (tier != VectorLayer::RenderTier::Capped &&
         layer->hasStrokeCacheAllocated()) {

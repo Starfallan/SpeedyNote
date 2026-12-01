@@ -258,6 +258,8 @@ node benchmarks/pdf/bench.mjs compare --baseline out/pdf-benchmark/paired --cand
 
 ## 验证工具
 
+无边笔记持续拖动也复用环形截图。下述手动入口同时检查无边笔记冷分块的即时显示、空区域不创建分块、跨块文字/图片/透明笔迹、普通及高倍缩放、负坐标和分数 DPR，以及松手/隐藏/切文档后的恢复。它们是功能与像素检查；现有 PDF 性能套件不代表无边笔记的 CPU、内存或笔输入表现。设计与验证记录见[无边笔记持续拖动](../../docs/decisions/implemented/bug-fix/2026-12-01-edgeless-live-pan.md)。
+
 后续候选构建另外包含 PDF 请求生命周期功能测试，覆盖去重、失效、文档切换和局部重绘。该测试由用户下载构建包后按需运行，Actions 不执行它，也不以它的结果限制构建包上传。从便携包根目录调用：
 
 ```powershell

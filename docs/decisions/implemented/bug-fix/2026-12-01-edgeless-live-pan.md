@@ -30,7 +30,13 @@ Status: implemented
 
 首次候选 `3b29651` 的 [Actions](https://github.com/Starfallan/SpeedyNote/actions/runs/46644526894) 两种架构编译上传成功。下载后四种显示比例各 1273 项检查，均有 28 项无边画布像素失败；冷分块显示、空区域与手势生命周期检查通过，原有 PDF 检查通过。失败涉及分块边界虚线相位，以及深色背景下底色接缝的一色阶差异，未降低像素比较要求。原报告保留在 `out/pdf-benchmark/edgeless-live-pan-check`。
 
-本机缺少完整 MuPDF 构建环境，但找到 Qt 6.12/MSVC SDK，可以提取实际环形合成、分块边界和背景绘制函数进行独立复现。固定虚线段、关闭分块矩形底色抗锯齿后，该复现 **192/192** 通过（浅色/深色、1x/6x、DPR 1/1.25/1.5/2、往返与负坐标）。脚本与产物在 `out/pdf-benchmark/check-edgeless-raster.*`。它不代替完整应用的跨块内容验证；修正版原生构建与手动检查待完成。
+本机缺少完整 MuPDF 构建环境，但找到 Qt 6.12/MSVC SDK，可以提取实际环形合成、分块边界和背景绘制函数进行独立复现。固定虚线段、关闭分块矩形底色抗锯齿后，该复现 **192/192** 通过（浅色/深色、1x/6x、DPR 1/1.25/1.5/2、往返与负坐标）。脚本与产物在 `out/pdf-benchmark/check-edgeless-raster.*`。它不代替完整应用的跨块内容验证。
+
+修正版 `6890e9f` 的 [Actions](https://github.com/Starfallan/SpeedyNote/actions/runs/46648864752) x86_64/ARM64 均编译上传成功，已有 Node 工具检查通过。下载后的 x86_64 在 100%/125%/150%/200% 显示缩放分别 **1273/1273**，diagnostics=0，stderr 为空；报告保留在 `out/pdf-benchmark/edgeless-live-pan-fixed-check`。exe SHA256：`1c9d33476a6aac6b235e6d2b631adedb85ab3f483a17d547e00b253537648ce7`。本次共两次 Actions，功能检查均在本机下载后执行，未增加 Actions 测试或上传限制。
+
+Step5 对照构建配方增加恢复 Page.cpp/Page.h，防止新的底色参数进入旧应用或被配方的源码范围检查拒绝。脚本的成功、编译失败和意外源码三个模拟场景验证了候选文件恢复及来源记录；本次没有构建 Step5 程序。
+
+Surface、物理笔/触摸并行操作、ARM64 运行期、长时间拖动的内存和 CPU 尚未实测。现有 PDF Benchmark 不能作为无边笔记的性能数据，不宣称十倍或具体比例提速。
 
 ## Consequences
 

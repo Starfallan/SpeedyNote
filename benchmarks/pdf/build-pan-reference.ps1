@@ -13,6 +13,7 @@ if ((Test-Path -LiteralPath $savedCandidatePath) -or (Test-Path -LiteralPath $re
 }
 $referenceFiles = @(
     'source/core/DocumentViewport.cpp', 'source/core/DocumentViewport.h',
+    'source/core/Page.cpp', 'source/core/Page.h',
     'source/core/PdfRenderLifecycleTests.h', 'source/pdf/MuPdfProvider.cpp',
     'source/core/DarkModeUtils.cpp', 'source/core/DarkModeUtils.h'
 )

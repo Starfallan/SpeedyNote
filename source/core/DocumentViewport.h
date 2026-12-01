@@ -1216,6 +1216,10 @@ public:
      *        bar button or a key press is reported too.
      */
     void updateInteractionSessionState();
+
+    /// Commit and dismiss an idle lasso selection only when pos misses its
+    /// bounds/handles and viewport widgets. Shared by pen handoff and touch tap.
+    bool dismissLassoSelectionAt(const QPointF& pos);
     
     // ===== Layout Engine (Task 1.3.2) =====
     
@@ -3043,6 +3047,10 @@ signals:
      * selection-changed signal at all. Re-emitted only on an actual change.
      */
     void interactionSessionChanged(bool open);
+
+    /// Synchronous opportunity to finish a released Hold mapping before this
+    /// pen press opens a new contact. Never emitted for post-paste dismissal.
+    void lassoSelectionPenPressed(QPointF pos);
     
     /**
      * @brief Emitted when internal stroke clipboard state changes.

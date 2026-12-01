@@ -2446,6 +2446,10 @@ void MainWindow::connectViewportScrollSignals(DocumentViewport* viewport) {
         disconnect(m_stylusSessionConn);
         m_stylusSessionConn = {};
     }
+    if (m_stylusLassoPressConn) {
+        disconnect(m_stylusLassoPressConn);
+        m_stylusLassoPressConn = {};
+    }
     if (m_strokeClipboardConn) {
         disconnect(m_strokeClipboardConn);
         m_strokeClipboardConn = {};
@@ -2688,6 +2692,24 @@ void MainWindow::connectViewportScrollSignals(DocumentViewport* viewport) {
     // input the postponed Hold revert listens to.
     m_stylusSessionConn = connect(viewport, &DocumentViewport::interactionSessionChanged,
                                   this, &MainWindow::onStylusInteractionSessionChanged);
+
+    // Only a released Hold mapping may hand this press back to the saved tool.
+    // The viewport has already excluded widget/button-only events, and owns
+    // selection hit testing. Clearing it closes the old session through the
+    // existing signal above before the new contact starts.
+    m_stylusLassoPressConn = connect(
+        viewport, &DocumentViewport::lassoSelectionPenPressed, this,
+        [this, viewport](QPointF pos) {
+            const bool pendingLasso =
+                (m_stylusButtonAPendingRevert && m_stylusButtonATool == ToolType::Lasso)
+                || (m_stylusButtonBPendingRevert && m_stylusButtonBTool == ToolType::Lasso);
+            if (m_stylusButtonMappedViewport != viewport
+                || m_stylusButtonAHeld || m_stylusButtonBHeld
+                || !pendingLasso) {
+                return;
+            }
+            viewport->dismissLassoSelectionAt(pos);
+        }, Qt::DirectConnection);
 
     // Sync the recolor swatch on the LassoActionBar to the current pen color
     // every time a fresh selection appears, so the "default" target color

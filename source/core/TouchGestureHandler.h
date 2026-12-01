@@ -106,6 +106,13 @@ private:
     // ===== Single-finger Pan Tracking =====
     bool m_panActive = false;                ///< Whether a touch pan is in progress
     QPointF m_lastPos;                       ///< Last touch position (viewport coords)
+
+    // Armed only while a lasso selection exists. No timer callbacks or event
+    // buffering; crossing the slop or seeing another finger disarms the tap.
+    int m_tapTouchId = -1;
+    QPointF m_tapStartPos;
+    QElapsedTimer m_tapTimer;
+    static constexpr qreal TAP_SLOP_PX = 8.0;
     
     // ===== Pinch-to-zoom Tracking =====
     bool m_pinchActive = false;              ///< Whether a pinch gesture is in progress

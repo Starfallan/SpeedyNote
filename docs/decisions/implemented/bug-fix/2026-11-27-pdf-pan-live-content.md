@@ -49,6 +49,8 @@ DPR 1.25/1.5 的截图严格像素比较失败；增量裁剪现在按物理像�
 
 ## Related records
 
+- [套索首笔交接与轻点取消](2026-12-01-lasso-input-handoff.md)：在选区存在时识别单指轻点，沿用笔按下前结束平移及触控不抢占笔接触的约束，保留实时截图合成。
+
 - [环形手势截图](../architecture/2026-12-01-circular-pan-frame.md)：替换线性截图移动，实时加载、场景层次和生命周期继续适用。
 
 - [像素存储与局部合成](../architecture/2026-12-01-pdf-raster-storage-and-composition.md)：PDF 结果到达使用随截图移动的局部脏区，全局失效仍刷新全图。

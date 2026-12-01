@@ -8,6 +8,7 @@
 #pragma once
 
 #include "DocumentViewport.h"
+#include "TouchGestureHandler.h"
 #include "DarkModeUtils.h"
 #include "Document.h"
 #include "ObjectConstraints.h"
@@ -47,6 +48,7 @@
 #include <QSignalSpy>
 #include <QSlider>
 #include <QTabletEvent>
+#include <QtTest/qtesttouch.h>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -5429,6 +5431,239 @@ public:
         return true;
     }
 
+    /// A released Hold selection yields the outside press to ink, but retains
+    /// inside transforms and the independent post-paste dismissal policy.
+    static bool testLassoInputHandoff() {
+        printf("  testLassoInputHandoff... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+        auto doc = Document::createNew("Lasso input handoff");
+        struct RestorePanSetting {
+            bool saved = DocumentViewport::panOutsidePagesEnabled();
+            ~RestorePanSetting() { DocumentViewport::setPanOutsidePagesEnabled(saved); }
+        } restorePanSetting;
+        DocumentViewport::setPanOutsidePagesEnabled(true);
+        doc->addPage();
+        Page* page = doc->page(0);
+        VectorStroke stroke;
+        stroke.id = "handoff-source";
+        stroke.baseThickness = 2.0;
+        for (const QPointF pos : {QPointF(100, 100), QPointF(200, 200)}) {
+            StrokePoint pt;
+            pt.pos = pos;
+            pt.pressure = 1.0;
+            stroke.points.append(pt);
+        }
+        stroke.updateBoundingBox();
+        page->activeLayer()->addStroke(stroke);
+
+        DocumentViewport vp;
+        vp.resize(1200, 900);
+        vp.setAttribute(Qt::WA_DontShowOnScreen, true);
+        vp.show();
+        QApplication::processEvents();
+        vp.setDocument(doc.get());
+        vp.setZoomLevel(1.0);
+        vp.setLayoutMode(LayoutMode::SingleColumn);
+        vp.setPanOffset(QPointF());
+        auto select = [&]() {
+            vp.setCurrentTool(ToolType::Lasso);
+            vp.m_lassoSelection.selectedStrokes = {stroke};
+            vp.m_lassoSelection.sourcePageIndex = 0;
+            vp.m_lassoSelection.sourceLayerIndex = 0;
+            vp.m_lassoSelection.boundingBox = stroke.boundingBox;
+            vp.m_lassoSelection.transformOrigin = stroke.boundingBox.center();
+            vp.updateInteractionSessionState();
+        };
+        auto pen = [&](PointerEvent::Type type, QPointF pagePos) {
+            PointerEvent pe;
+            pe.type = type;
+            pe.source = PointerEvent::Stylus;
+            pe.viewportPos = vp.documentToViewport(pagePos + vp.pagePosition(0));
+            pe.pageHit = vp.viewportToPage(pe.viewportPos);
+            pe.pressure = 0.65;
+            pe.timestamp = 1234;
+            pe.button = Qt::LeftButton;
+            return pe;
+        };
+
+        // Exercise the synchronous viewport/MainWindow contract: only a
+        // released Hold mapping dismisses, and session-close restores the pen.
+        bool pendingHold = true;
+        QObject::connect(&vp, &DocumentViewport::lassoSelectionPenPressed, &vp,
+            [&](QPointF pos) { if (pendingHold) vp.dismissLassoSelectionAt(pos); });
+        QObject::connect(&vp, &DocumentViewport::interactionSessionChanged, &vp,
+            [&](bool open) {
+                if (!open && pendingHold) {
+                    pendingHold = false;
+                    vp.setCurrentTool(ToolType::Pen);
+                }
+            });
+
+        // A pen drag in the page margin still pans without dismissing. The
+        // page-margin tap path, not the new ink handoff, decides when to clear.
+        select();
+        vp.handlePointerEvent(pen(PointerEvent::Press, QPointF(-100, 150)));
+        vp.handlePointerEvent(pen(PointerEvent::Move, QPointF(-100, 190)));
+        if (!vp.hasLassoSelection() || !pendingHold || !vp.m_offPagePanDragging)
+            return fail("page-margin drag dismissed the Hold selection");
+        vp.handlePointerEvent(pen(PointerEvent::Release, QPointF(-100, 190)));
+
+        vp.handlePointerEvent(pen(PointerEvent::Press, QPointF(150, 150)));
+        if (!vp.m_isTransformingSelection || !vp.hasLassoSelection() || !pendingHold)
+            return fail("inside press did not keep the selection transform");
+        vp.handlePointerEvent(pen(PointerEvent::Release, QPointF(150, 150)));
+        vp.m_lassoSelection.offset = QPointF(10, 0);
+        const auto press = pen(PointerEvent::Press, QPointF(350, 350));
+        vp.handlePointerEvent(press);
+        if (pendingHold || vp.hasLassoSelection() || !vp.m_isDrawing
+            || vp.m_isDrawingLasso || vp.currentTool() != ToolType::Pen
+            || vp.m_currentStroke.points.isEmpty())
+            return fail("outside press did not immediately start ink");
+        const StrokePoint first = vp.m_currentStroke.points.first();
+        if (first.pos != press.pageHit.pagePoint || first.timestamp != press.timestamp
+            || !qFuzzyCompare(first.pressure, vp.applyPenPressureFloor(press.pressure)))
+            return fail("handoff lost the first sample or pressure");
+        vp.handlePointerEvent(pen(PointerEvent::Move, QPointF(380, 380)));
+        vp.handlePointerEvent(pen(PointerEvent::Release, QPointF(380, 380)));
+        if (page->activeLayer()->strokeCount() != 2 || vp.isInteractionSessionOpen())
+            return fail("handoff did not commit exactly one new stroke");
+        bool moved = false;
+        for (const auto& s : page->activeLayer()->strokes()) {
+            if (!s.points.isEmpty() && s.points.first().pos == QPointF(110, 100))
+                moved = true;
+        }
+        if (!moved) return fail("dismissal discarded the pending transform");
+
+        // Manual Lasso / Toggle / still-held mappings do not authorize handoff.
+        select();
+        vp.handlePointerEvent(press);
+        if (vp.currentTool() != ToolType::Lasso || !vp.m_isDrawingLasso || vp.m_isDrawing)
+            return fail("ordinary lasso press was changed into ink");
+        vp.handlePointerEvent(pen(PointerEvent::Release, QPointF(350, 350)));
+
+        // The separate post-paste policy must still consume the dismissal.
+        select();
+        vp.m_hasPrePasteTool = true;
+        vp.m_prePasteTool = ToolType::Pen;
+        QSignalSpy handoff(&vp, &DocumentViewport::lassoSelectionPenPressed);
+        vp.handlePointerEvent(press);
+        if (handoff.count() || vp.m_isDrawing || !vp.m_suppressUntilRelease)
+            return fail("post-paste dismissal entered the Hold handoff");
+        vp.handlePointerEvent(pen(PointerEvent::Release, QPointF(350, 350)));
+        return true;
+    }
+
+    static bool testLassoTouchDismissal() {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        printf("  testLassoTouchDismissal... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+        auto doc = Document::createNew("Lasso touch dismissal");
+        doc->addPage();
+        DocumentViewport vp;
+        vp.resize(1200, 900);
+        vp.setAttribute(Qt::WA_DontShowOnScreen, true);
+        vp.show();
+        QApplication::processEvents();
+        vp.setDocument(doc.get());
+        vp.setZoomLevel(1.0);
+        vp.setLayoutMode(LayoutMode::SingleColumn);
+        vp.setPanOffset(QPointF());
+        vp.setCurrentTool(ToolType::Lasso);
+        vp.setTouchGestureMode(TouchGestureMode::Full);
+        vp.m_touchCooldownActive = false;
+        auto select = [&]() {
+            VectorStroke stroke;
+            vp.m_lassoSelection.selectedStrokes = {stroke};
+            vp.m_lassoSelection.sourcePageIndex = 0;
+            vp.m_lassoSelection.boundingBox = QRectF(100, 100, 100, 100);
+            vp.m_lassoSelection.transformOrigin = QPointF(150, 150);
+            vp.updateInteractionSessionState();
+        };
+        static auto* device = QTest::createTouchDevice();
+        auto touch = QTest::touchEvent(&vp, device, false);
+        auto at = [&](QPointF p) {
+            return vp.documentToViewport(p + vp.pagePosition(0)).toPoint();
+        };
+        const QPoint outside = at(QPointF(350, 350));
+        select();
+        const QPointF panBefore = vp.panOffset();
+        touch.press(0, outside, &vp).commit();
+        touch.move(0, outside + QPoint(2, 1), &vp).commit();
+        touch.release(0, outside + QPoint(2, 1), &vp).commit();
+        if (vp.hasLassoSelection() || vp.isInteractionSessionOpen()
+            || vp.panOffset() != panBefore || vp.m_touchHandler->isActive())
+            return fail("tap did not dismiss cleanly without pan/inertia");
+
+        select();
+        touch.press(0, at(QPointF(150, 150)), &vp).commit();
+        touch.release(0, at(QPointF(150, 150)), &vp).commit();
+        if (!vp.hasLassoSelection()) return fail("inside tap cleared the selection");
+
+        QWidget control(&vp);
+        control.setGeometry(QRect(outside - QPoint(15, 15), QSize(30, 30)));
+        control.show();
+        touch.press(0, outside, &vp).commit();
+        touch.release(0, outside, &vp).commit();
+        if (!vp.hasLassoSelection()) return fail("tap on a control cleared the selection");
+        control.hide();
+
+        // An out-and-back swipe remains a swipe even with zero final travel.
+        touch.press(0, outside, &vp).commit();
+        touch.move(0, outside + QPoint(0, -40), &vp).commit();
+        touch.move(0, outside, &vp).commit();
+        touch.release(0, outside, &vp).commit();
+        if (!vp.hasLassoSelection()) return fail("swipe was mistaken for a tap");
+        vp.m_touchHandler->reset();
+        vp.endPanGesture();
+
+        touch.press(0, outside, &vp).commit();
+        touch.stationary(0).press(1, outside + QPoint(100, 0), &vp).commit();
+        touch.stationary(0).release(1, outside + QPoint(100, 0), &vp).commit();
+        touch.release(0, outside, &vp).commit();
+        if (!vp.hasLassoSelection()) return fail("pinch ending on one finger dismissed");
+
+        touch.press(0, outside, &vp).commit();
+        QTouchEvent cancel(QEvent::TouchCancel, device);
+        QApplication::sendEvent(&vp, &cancel);
+        touch.release(0, outside, &vp).commit();
+        if (!vp.hasLassoSelection()) return fail("cancelled touch dismissed selection");
+
+        vp.setTouchGestureMode(TouchGestureMode::Disabled);
+        touch.press(0, outside, &vp).commit();
+        touch.release(0, outside, &vp).commit();
+        if (!vp.hasLassoSelection()) return fail("disabled touch dismissed selection");
+
+        // Once a finger has dismissed a pasted selection, the next pen press
+        // must not be charged again for the same dismissal.
+        vp.setTouchGestureMode(TouchGestureMode::Full);
+        vp.m_hasPrePasteTool = true;
+        vp.m_prePasteTool = ToolType::Pen;
+        const QPoint resumeAt = at(QPointF(350, 350));
+        touch.press(0, resumeAt, &vp).commit();
+        touch.release(0, resumeAt, &vp).commit();
+        if (vp.hasLassoSelection() || vp.m_hasPrePasteTool
+            || vp.currentTool() != ToolType::Pen)
+            return fail("touch dismissal left the paste tool waiting");
+        PointerEvent nextPen;
+        nextPen.type = PointerEvent::Press;
+        nextPen.source = PointerEvent::Stylus;
+        nextPen.viewportPos = resumeAt;
+        nextPen.pageHit = vp.viewportToPage(resumeAt);
+        nextPen.pressure = 0.6;
+        vp.handlePointerEvent(nextPen);
+        if (!vp.m_isDrawing) return fail("touch-dismissed paste consumed the next pen press");
+        nextPen.type = PointerEvent::Release;
+        vp.handlePointerEvent(nextPen);
+#endif
+        return true;
+    }
+
     /**
      * @brief Post-paste behavior: the pasted strokes stay selected, and an
      *        empty-space click returns to the tool that was active before.
@@ -7536,6 +7771,8 @@ public:
         runTest(testRectangleLasso, "testRectangleLasso");
         runTest(testUniversalPasteArbitration, "testUniversalPasteArbitration");
         runTest(testPasteSelectionState, "testPasteSelectionState");
+        runTest(testLassoInputHandoff, "testLassoInputHandoff");
+        runTest(testLassoTouchDismissal, "testLassoTouchDismissal");
         runTest(testObjectCopyClipboardSemantics, "testObjectCopyClipboardSemantics");
         
         printf("\n=== Results: %d passed, %d failed ===\n\n", passed, failed);

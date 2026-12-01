@@ -1334,6 +1334,27 @@ void DocumentViewport::updateInteractionSessionState()
     emit interactionSessionChanged(open);
 }
 
+bool DocumentViewport::dismissLassoSelectionAt(const QPointF& pos)
+{
+    if (!m_document || m_currentTool != ToolType::Lasso || m_pointerActive
+        || m_isDrawingLasso || m_isTransformingSelection
+        || !m_lassoSelection.isValid() || pointerOverViewportWidget(pos)
+        || hitTestSelectionHandles(pos) != HandleHit::None) {
+        return false;
+    }
+
+    if (m_lassoSelection.hasTransform()) {
+        applySelectionTransform();
+    } else {
+        clearLassoSelection();
+    }
+    if (m_lassoSelection.isValid()) return false;
+    // A finger can finish a pasted selection too. Restore now so the next
+    // pen contact is not consumed by the post-paste dismissal policy.
+    returnToPrePasteTool();
+    return true;
+}
+
 void DocumentViewport::beginObjectPointerGesture(const PointerEvent& pe)
 {
     m_objectGestureButton =
@@ -7078,6 +7099,15 @@ void DocumentViewport::handlePointerPress(const PointerEvent& pe)
         setFocus(Qt::OtherFocusReason);
     }
     
+    // Close the OLD selection session before opening this contact. A released
+    // Hold mapping can then restore the pen synchronously, and this same press
+    // reaches startStroke with its original position and pressure. No replay.
+    if (pe.source == PointerEvent::Stylus && !m_pointerActive
+        && m_currentTool == ToolType::Lasso && m_lassoSelection.isValid()
+        && !m_hasPrePasteTool && (m_document->isEdgeless() || pe.pageHit.valid())) {
+        emit lassoSelectionPenPressed(pe.viewportPos);
+    }
+
     // Set active state
     m_pointerActive = true;
     m_activeSource = pe.source;

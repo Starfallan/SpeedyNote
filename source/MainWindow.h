@@ -1042,6 +1042,7 @@ private:
     // The mapped viewport's interaction-session signal. Tracked so a viewport
     // switch drops it instead of letting a stale pane revert the new one.
     QMetaObject::Connection m_stylusSessionConn;
+    QMetaObject::Connection m_stylusLassoPressConn;
 };
 
 #endif // MAINWINDOW_H

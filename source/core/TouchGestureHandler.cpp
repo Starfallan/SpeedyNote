@@ -152,6 +152,7 @@ void TouchGestureHandler::reset()
     // Clear gesture state (don't call endTouchPan/endTouchPinch as viewport may be in invalid state)
     m_panActive = false;
     m_pinchActive = false;
+    m_tapTouchId = -1;
     
     // Clear position-based state (prevents stale values after resume)
     m_lastPos = QPointF();
@@ -183,6 +184,7 @@ void TouchGestureHandler::setMode(TouchGestureMode mode)
     if (m_mode == mode) {
         return;
     }
+    m_tapTouchId = -1;
     
     // Stop inertia timer if running (critical: must happen before mode change)
     // Without this, inertia would continue even after mode changes to Disabled
@@ -223,6 +225,9 @@ bool TouchGestureHandler::handleTouchEvent(QTouchEvent* event)
     }
     
     const auto& points = SN_TOUCH_POINTS(event);
+    bool tapReleased = false;
+    bool canStartTap = event->type() == QEvent::TouchBegin && points.size() == 1;
+    if (event->type() == QEvent::TouchCancel) m_tapTouchId = -1;
     
     // ===== Track touch point IDs across events (Android fix) =====
     // On Android, touch events may not include all active points in every event.
@@ -251,6 +256,8 @@ bool TouchGestureHandler::handleTouchEvent(QTouchEvent* event)
             int nativeCount = getNativeTouchCount();
             qint64 timeSinceNative = getTimeSinceLastNativeTouch();
             if (nativeCount >= 2 && timeSinceNative >= 0 && timeSinceNative < 100) {
+                m_tapTouchId = -1;
+                canStartTap = false;
                 // Add the new point to our tracking (don't clear existing IDs)
                 qint64 now = QDateTime::currentMSecsSinceEpoch();
                 for (const auto& pt : points) {
@@ -287,6 +294,7 @@ bool TouchGestureHandler::handleTouchEvent(QTouchEvent* event)
         // Clear handler's gesture flags
         m_panActive = false;
         m_pinchActive = false;
+        m_tapTouchId = -1;
         
         // CRITICAL: Also reset the viewport's gesture state
         // Without this, the viewport keeps a stale grabbed pixmap and
@@ -306,6 +314,21 @@ bool TouchGestureHandler::handleTouchEvent(QTouchEvent* event)
     
     for (const auto& pt : points) {
         int id = pt.id();
+
+        // Inspect the released point too: a fast swipe may have no Update.
+        // A second ID permanently disqualifies this sequence, including a
+        // finger that joined and left before the remaining finger lifts.
+        if (m_tapTouchId >= 0) {
+            const QPointF travel = SN_TP_POS(pt) - m_tapStartPos;
+            if (id != m_tapTouchId
+                || travel.x() * travel.x() + travel.y() * travel.y()
+                    > TAP_SLOP_PX * TAP_SLOP_PX
+                || m_tapTimer.elapsed() > TAP_MAX_DURATION_MS) {
+                m_tapTouchId = -1;
+            } else if (pt.state() == SN_TP_RELEASED) {
+                tapReleased = true;
+            }
+        }
         
         if (pt.state() == SN_TP_PRESSED) {
             m_trackedTouchIds.insert(id);
@@ -383,6 +406,10 @@ bool TouchGestureHandler::handleTouchEvent(QTouchEvent* event)
     
     // Only trust native if data is fresh (< 100ms old)
     if (nativeCount > 0 && timeSinceNative >= 0 && timeSinceNative < 100) {
+        if (nativeCount >= 2) {
+            m_tapTouchId = -1;
+            canStartTap = false;
+        }
         int qtActivePoints = activePoints.size();
         
         // If native says 2+ fingers but Qt only has 0-1, Qt lost a touch point
@@ -434,6 +461,13 @@ bool TouchGestureHandler::handleTouchEvent(QTouchEvent* event)
             m_lastPos = SN_TP_POS(point);
             m_panActive = true;
             m_pinchActive = false;  // Ensure clean state
+
+            if (canStartTap && m_activeTouchPoints == 1
+                && m_viewport->hasLassoSelection()) {
+                m_tapTouchId = point.id();
+                m_tapStartPos = m_lastPos;
+                m_tapTimer.start();
+            }
             
             // Start velocity tracking
             m_velocitySamples.clear();
@@ -569,6 +603,13 @@ bool TouchGestureHandler::handleTouchEvent(QTouchEvent* event)
         }
 #endif
         if (m_panActive && m_activeTouchPoints == 1 && !activePoints.isEmpty()) {
+            // Keep tiny tap jitter from moving the selection or feeding the
+            // inertia estimator. Once disarmed, pan includes the full travel
+            // from m_lastPos, so the first scroll delta is not lost.
+            if (m_tapTouchId >= 0) {
+                event->accept();
+                return true;
+            }
             const auto& point = *activePoints.first();
             QPointF currentPos = SN_TP_POS(point);
             QPointF delta = currentPos - m_lastPos;
@@ -770,6 +811,7 @@ bool TouchGestureHandler::handleTouchEvent(QTouchEvent* event)
             
             // Only trust native if data is fresh
             if (nativeCount >= 2 && timeSinceNative >= 0 && timeSinceNative < 100) {
+                m_tapTouchId = -1;
 #ifdef SPEEDYNOTE_DEBUG
                 qDebug() << "[TouchGestureHandler] TouchEnd but native has" << nativeCount
                          << "touches - ignoring spurious end event";
@@ -789,10 +831,16 @@ bool TouchGestureHandler::handleTouchEvent(QTouchEvent* event)
         }
 #endif
                 
+        const bool isTap = event->type() == QEvent::TouchEnd
+            && m_tapTouchId >= 0 && tapReleased && m_activeTouchPoints == 0
+            && m_tapTimer.elapsed() <= TAP_MAX_DURATION_MS;
+        const QPointF tapPos = m_tapStartPos;
+        m_tapTouchId = -1;
+
         // TG.2.3: End pan gesture
         if (m_panActive) {
             // Start inertia only on normal end (not cancel)
-            endTouchPan(event->type() != QEvent::TouchCancel);
+            endTouchPan(event->type() != QEvent::TouchCancel && !isTap);
         }
         
         if (m_pinchActive) {
@@ -821,6 +869,10 @@ bool TouchGestureHandler::handleTouchEvent(QTouchEvent* event)
         m_trackedTouchIds.clear();
         m_lastTouchPositions.clear();
         m_touchIdLastSeenTime.clear();
+
+        // Finish touch bookkeeping before selection signals can restore a
+        // tool. The existing viewport gate excludes controls and pen contacts.
+        if (isTap) m_viewport->dismissLassoSelectionAt(tapPos);
         
         event->accept();
         return true;
@@ -922,6 +974,7 @@ void TouchGestureHandler::onInertiaFrame()
 bool TouchGestureHandler::handleTwoFingerGestureNative(QTouchEvent* event,
                                                         QPointF pos1, QPointF pos2)
 {
+    m_tapTouchId = -1;
     QPointF centroid = (pos1 + pos2) / 2.0;
     qreal distance = QLineF(pos1, pos2).length();
     if (distance < 1.0) distance = 1.0;

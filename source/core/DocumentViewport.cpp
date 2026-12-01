@@ -21518,7 +21518,8 @@ void DocumentViewport::renderEdgelessMode(QPainter& painter, const QRect& dirtyR
                 tile->gridColor,
                 tile->gridSpacing,
                 tile->lineSpacing,
-                1.0 / m_zoomLevel  // Constant pen width in screen pixels
+                1.0 / m_zoomLevel, // Constant pen width in screen pixels
+                false             // Adjacent tile backgrounds have no antialiased gap
             );
         } else {
             // Empty tile coordinate: use document defaults
@@ -21530,7 +21531,8 @@ void DocumentViewport::renderEdgelessMode(QPainter& painter, const QRect& dirtyR
                 m_document->defaultGridColor,
                 m_document->defaultGridSpacing,
                 m_document->defaultLineSpacing,
-                1.0 / m_zoomLevel  // Constant pen width in screen pixels
+                1.0 / m_zoomLevel,
+                false
             );
         }
     }
@@ -21839,24 +21841,50 @@ void DocumentViewport::drawTileBoundaries(QPainter& painter, QRectF viewRect)
     int minTy = static_cast<int>(std::floor(viewRect.top() / tileSize));
     int maxTy = static_cast<int>(std::ceil(viewRect.bottom() / tileSize));
     
-    // Semi-transparent dashed lines
-    painter.setPen(QPen(QColor(100, 100, 100, 100), 1.0 / m_zoomLevel, Qt::DashLine));
+    // Anchor dashes to document coordinates. Qt's dashed-line rasterization
+    // can change phase when the same line is clipped by a wrapped pixmap edge;
+    // explicit solid segments keep both partial paints and retained pixels aligned.
+    QPen boundaryPen(QColor(100, 100, 100, 100), 1.0 / m_zoomLevel);
+    boundaryPen.setCapStyle(Qt::FlatCap);
+    painter.setPen(boundaryPen);
+    const qreal period = 6.0 / m_zoomLevel;
+    const qreal dashLength = 4.0 / m_zoomLevel;
+    std::array<QLineF, 128> segments;
+    int count = 0;
+    auto append = [&](const QLineF& segment) {
+        segments[count++] = segment;
+        if (count == int(segments.size())) {
+            painter.drawLines(segments.data(), count);
+            count = 0;
+        }
+    };
     
     // Vertical lines
     for (int tx = minTx; tx <= maxTx; ++tx) {
         qreal x = tx * tileSize;
-        painter.drawLine(QPointF(x, viewRect.top()), QPointF(x, viewRect.bottom()));
+        const qint64 first = qint64(std::floor(viewRect.top() / period));
+        const qint64 last = qint64(std::ceil(viewRect.bottom() / period));
+        for (qint64 i = first; i < last; ++i) {
+            const qreal y = i * period;
+            append(QLineF(x, y, x, y + dashLength));
+        }
     }
     
     // Horizontal lines
     for (int ty = minTy; ty <= maxTy; ++ty) {
         qreal y = ty * tileSize;
-        painter.drawLine(QPointF(viewRect.left(), y), QPointF(viewRect.right(), y));
+        const qint64 first = qint64(std::floor(viewRect.left() / period));
+        const qint64 last = qint64(std::ceil(viewRect.right() / period));
+        for (qint64 i = first; i < last; ++i) {
+            const qreal x = i * period;
+            append(QLineF(x, y, x + dashLength, y));
+        }
     }
+    if (count) painter.drawLines(segments.data(), count);
     
     // Draw origin marker (tile 0,0 corner)
-    QPointF origin(0, 0);
-    if (viewRect.contains(origin)) {
+    if (viewRect.intersects(QRectF(-21 / m_zoomLevel, -21 / m_zoomLevel,
+                                   42 / m_zoomLevel, 42 / m_zoomLevel))) {
         painter.setPen(QPen(QColor(255, 100, 100), 2.0 / m_zoomLevel));
         painter.drawLine(QPointF(-20 / m_zoomLevel, 0), QPointF(20 / m_zoomLevel, 0));
         painter.drawLine(QPointF(0, -20 / m_zoomLevel), QPointF(0, 20 / m_zoomLevel));

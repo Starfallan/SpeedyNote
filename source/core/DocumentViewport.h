@@ -4165,7 +4165,7 @@ private:
      * During viewport gestures (Ctrl+wheel for zoom, Shift+wheel for horizontal pan,
      * Alt+wheel for vertical pan, touch pinch), we defer expensive rendering.
      * Instead, we capture a snapshot of the viewport and transform it during the
-     * gesture. Paged pan refreshes exposed content at a bounded rate; zoom
+     * gesture. Pan in either document mode refreshes newly exposed content; zoom
      * defers rendering at the final DPI until the gesture ends.
      * 
      * Cached-frame movement avoids traversing the scene on every input event.

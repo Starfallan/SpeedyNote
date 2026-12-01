@@ -595,10 +595,15 @@ void Page::renderBackgroundPattern(
     const QColor& gridColor,
     qreal gridSpacing,
     qreal lineSpacing,
-    qreal penWidth)
+    qreal penWidth,
+    bool antialiasBackground)
 {
-    // Fill background color
+    // Adjacent infinite-canvas tiles must cover the background without an
+    // antialiased gap; preserve antialiasing for the pattern and other callers.
+    const bool hadAntialiasing = painter.testRenderHint(QPainter::Antialiasing);
+    if (!antialiasBackground) painter.setRenderHint(QPainter::Antialiasing, false);
     painter.fillRect(rect, bgColor);
+    if (!antialiasBackground) painter.setRenderHint(QPainter::Antialiasing, hadAntialiasing);
     
     // Draw pattern based on type
     switch (bgType) {

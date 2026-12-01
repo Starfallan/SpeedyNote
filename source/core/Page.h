@@ -361,6 +361,7 @@ public:
      * @param gridSpacing Spacing between grid lines (ignored for Lines type).
      * @param lineSpacing Spacing between horizontal lines (ignored for Grid type).
      * @param penWidth Pen width for grid/lines (typically 1.0).
+     * @param antialiasBackground Disable for adjacent canvas tiles to avoid seams.
      */
     static void renderBackgroundPattern(
         QPainter& painter,
@@ -370,7 +371,8 @@ public:
         const QColor& gridColor,
         qreal gridSpacing,
         qreal lineSpacing,
-        qreal penWidth = 1.0
+        qreal penWidth = 1.0,
+        bool antialiasBackground = true
     );
     
     /**

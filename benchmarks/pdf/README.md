@@ -24,6 +24,8 @@ node benchmarks/pdf/bench.mjs compare --baseline out/pdf-benchmark/circular-pan-
 
 生命周期检查仍通过下载后的 `--test-pdf-render-lifecycle` 手动执行，不是 Actions 上传包的前置条件。
 
+`713e593` 修正版已完成 x86_64/ARM64 编译，四种显示比例的 x86_64 手动检查各 811/811。本机 30 次同程序配对的结果和限制见[环形截图记录](../../docs/decisions/implemented/architecture/2026-12-01-circular-pan-frame.md)：高倍阅读/回看 CPU 中位数分别下降约 13%/18%，事件循环 P99 同时增加零点几毫秒，尚未在 Surface 上验证。首次 `634f28e` 有像素失败，应使用修正版包。
+
 ### 构建操作
 
 1. 将包含本目录及原生入口的改动提交到测试分支并推送。

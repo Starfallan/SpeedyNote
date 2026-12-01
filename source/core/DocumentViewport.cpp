@@ -6,6 +6,7 @@
 
 #include "DocumentViewport.h"
 #include "DarkModeUtils.h"
+#include "PanFrameGeometry.h"
 #include "ObjectConstraints.h"      // Page containment for inserted objects
 #include "TouchGestureHandler.h"
 // Note: ShortcutManager.h no longer needed here - all shortcuts handled by MainWindow
@@ -3484,7 +3485,13 @@ void DocumentViewport::paintEvent(QPaintEvent* event)
             // Clear only what the shifted frame won't cover.
             fillBackgroundAround(painter, QRectF(panDeltaPixels, logicalSize));
             
-            painter.drawPixmap(panDeltaPixels, m_gesture.cachedFrame);
+            {
+#ifdef SPEEDYNOTE_PDF_BENCHMARK
+                PdfBenchmark::PanSample sample(m_pdfBenchmarkSink, PdfBenchmark::PanStage::Present);
+#endif
+                if (m_document && !m_document->isEdgeless()) drawPanFrame(painter);
+                else painter.drawPixmap(panDeltaPixels, m_gesture.cachedFrame);
+            }
 #ifdef SPEEDYNOTE_PDF_BENCHMARK
             if (m_pdfBenchmarkSink)
                 m_pdfBenchmarkSink->panFramePresent(QPoint(qRound(panDeltaPixels.x() * dpr),
@@ -5373,6 +5380,7 @@ void DocumentViewport::beginPanGesture()
     m_gesture.targetPan = m_panOffset;
     m_gesture.panFrameOrigin = m_panOffset;
     m_gesture.panFramePixelOffset = QPoint();
+    m_gesture.panFrameStorageOrigin = QPoint();
     
     // Capture current viewport as cached frame for fast shifting
     m_gesture.cachedFrame = grabOpaqueViewport();
@@ -5456,10 +5464,26 @@ void DocumentViewport::refreshPanFrame(bool includeContent)
     const QPoint shift = pixelOffset - m_gesture.panFramePixelOffset;
     const QRect frameRect = m_gesture.cachedFrame.rect();
     QRegion exposed;
-    // scroll operates on physical pixels, and must precede the QPainter.
     const bool fullRefresh = includeContent && m_gesture.panFrameDirty;
-    if (!shift.isNull() && !fullRefresh)
-        m_gesture.cachedFrame.scroll(shift.x(), shift.y(), frameRect, &exposed);
+    {
+#ifdef SPEEDYNOTE_PDF_BENCHMARK
+        PdfBenchmark::PanSample sample(m_pdfBenchmarkSink, PdfBenchmark::PanStage::Move);
+        if (m_pdfBenchmarkSink && m_pdfBenchmarkSink->linearPanFrame()) {
+            // Step6 snapshot movement retained only for matched A/B checks.
+            if (!shift.isNull() && !fullRefresh)
+                m_gesture.cachedFrame.scroll(shift.x(), shift.y(), frameRect, &exposed);
+            m_gesture.panFrameStorageOrigin = QPoint();
+        } else
+#endif
+        {
+            if (fullRefresh) m_gesture.panFrameStorageOrigin = QPoint();
+            else if (!shift.isNull()) {
+                m_gesture.panFrameStorageOrigin = PanFrameGeometry::shiftedOrigin(
+                    m_gesture.panFrameStorageOrigin, shift, frameRect.size());
+                exposed = QRegion(frameRect) - frameRect.translated(shift);
+            }
+        }
+    }
     // Local damage follows the snapshot even while the content timer waits.
     m_gesture.panFrameDamage = m_gesture.panFrameDamage.translated(shift) & frameRect;
     if (fullRefresh) exposed = QRegion(frameRect);
@@ -5475,31 +5499,58 @@ void DocumentViewport::refreshPanFrame(bool includeContent)
     const QPointF targetPan = m_panOffset;
     m_panOffset = m_gesture.startPan;
 
-    // Logical bounds are only for scene culling. The painter clip stays on
-    // exact physical pixel boundaries, including at fractional display scales.
-    QRegion dirty;
-    for (const QRect& part : exposed) {
-        dirty += QRectF(part.x() / dpr, part.y() / dpr,
-                        part.width() / dpr, part.height() / dpr).toAlignedRect();
-    }
-    dirty &= rect();
+    // Damage and coverage stay in screen coordinates; only storage wraps.
 #ifdef SPEEDYNOTE_PDF_BENCHMARK
     if (m_pdfBenchmarkSink) m_pdfBenchmarkSink->panFrameBegin(shift, exposed, dpr);
 #endif
     {
+#ifdef SPEEDYNOTE_PDF_BENCHMARK
+        PdfBenchmark::PanSample sample(m_pdfBenchmarkSink, PdfBenchmark::PanStage::Compose);
+#endif
         QPainter framePainter(&m_gesture.cachedFrame);
-        framePainter.scale(1 / dpr, 1 / dpr);
-        framePainter.setClipRegion(exposed);
-        framePainter.scale(dpr, dpr);
-        // Clear every clipped physical pixel opaquely. Antialiased fillRect
-        // on a logical dirty edge can blend with stale pixels at 125%/150%.
-        framePainter.fillRect(rect(), m_backgroundColor);
-        renderCanvas(framePainter, dirty.boundingRect());
+        const auto layout = PanFrameGeometry::layout(frameRect.size(), m_gesture.panFrameStorageOrigin);
+        for (int i = 0; i < layout.count; ++i) {
+            const auto& part = layout.parts[i];
+            const QRegion clipped = exposed & part.screen;
+            if (clipped.isEmpty()) continue;
+            framePainter.save();
+            framePainter.scale(1 / dpr, 1 / dpr);
+            framePainter.translate(part.storage.topLeft() - part.screen.topLeft());
+            framePainter.setClipRegion(clipped);
+            // Clear exact physical pixels before applying the logical transform.
+            framePainter.fillRect(part.screen, m_backgroundColor);
+            framePainter.scale(dpr, dpr);
+#ifdef SPEEDYNOTE_PDF_BENCHMARK
+            if (m_pdfBenchmarkSink)
+                m_pdfBenchmarkSink->panFramePart(part.storage.topLeft() - part.screen.topLeft());
+#endif
+            const QRect localDirty = QRectF(clipped.boundingRect().x() / dpr,
+                clipped.boundingRect().y() / dpr, clipped.boundingRect().width() / dpr,
+                clipped.boundingRect().height() / dpr).toAlignedRect().intersected(rect());
+            renderCanvas(framePainter, localDirty);
+            framePainter.restore();
+        }
     }
 #ifdef SPEEDYNOTE_PDF_BENCHMARK
     if (m_pdfBenchmarkSink) m_pdfBenchmarkSink->panFrameEnd();
 #endif
     m_panOffset = targetPan;
+}
+
+void DocumentViewport::drawPanFrame(QPainter& painter) const
+{
+    const qreal dpr = m_gesture.frameDevicePixelRatio;
+    if (!(dpr > 0) || m_gesture.cachedFrame.isNull()) return;
+    const auto layout = PanFrameGeometry::layout(m_gesture.cachedFrame.size(),
+                                                 m_gesture.panFrameStorageOrigin);
+    painter.save();
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+    painter.scale(1 / dpr, 1 / dpr);
+    for (int i = 0; i < layout.count; ++i) {
+        const auto& part = layout.parts[i];
+        painter.drawPixmap(QRectF(part.screen), m_gesture.cachedFrame, QRectF(part.storage));
+    }
+    painter.restore();
 }
 
 void DocumentViewport::repaintPdfRegion(const QRegion& dirty)

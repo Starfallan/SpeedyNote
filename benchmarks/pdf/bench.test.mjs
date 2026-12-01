@@ -7,10 +7,22 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { fixture, quantile, summarize, coverageIntegral, enrich, compareRuns } from './bench.mjs';
+import { fixture, quantile, summarize, coverageIntegral, enrich, compareRuns, runVariants } from './bench.mjs';
 
 const cli = fileURLToPath(new URL('./bench.mjs', import.meta.url));
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+test('pan storage comparison uses one binary and refuses incompatible scenarios/options', () => {
+  const options = { exe: 'speedynote.exe', 'pan-frame-pair': true };
+  const cases = [{ scenario: 'hand-read' }, { scenario: 'hand-review-scroll' }];
+  const variants = runVariants(options, cases);
+  assert.deepEqual(variants.map(v => [v.label, v.pan_frame_storage]),
+    [['baseline', 'linear'], ['candidate', 'circular']]);
+  assert.equal(variants[0].path, variants[1].path);
+  assert.throws(() => runVariants(options, [{ scenario: 'scroll' }]), /hand scenarios/);
+  assert.throws(() => runVariants({ ...options, against: 'other.exe' }, cases), /cannot be combined/);
+  assert.throws(() => runVariants({ ...options, label: 'candidate' }, cases), /cannot be combined/);
+  assert.equal(runVariants({ exe: 'a.exe', against: 'b.exe' }, cases).length, 2);
+});
 const frame = (at, missing, area = 100, unsharp = missing) => [at, 1, missing, unsharp, area, 1, .01];
 function result(value = 100) {
   return {

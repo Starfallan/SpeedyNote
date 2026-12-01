@@ -4193,6 +4193,7 @@ private:
         QPointF targetPan;                           ///< Target pan offset (accumulates changes)
         QPointF panFrameOrigin;                     ///< Fixed origin, avoids accumulated rounding
         QPoint panFramePixelOffset;
+        QPoint panFrameStorageOrigin;               ///< Screen origin inside circular physical storage
         bool panFrameDirty = false;                  ///< Content changed, not just position
         QRegion panFrameDamage;                      ///< Local damage in snapshot physical pixels
         bool panFrameRefreshDue = false;
@@ -4207,6 +4208,7 @@ private:
             panFrameDamage = QRegion();
             panFrameRefreshDue = false;
             panFramePixelOffset = QPoint();
+            panFrameStorageOrigin = QPoint();
         }
     };
     ViewportGestureState m_gesture;
@@ -4307,6 +4309,7 @@ private:
     void renderCanvas(QPainter& painter, const QRect& dirtyRect);
     void schedulePanFrameRefresh(bool contentChanged = false);
     void refreshPanFrame(bool includeContent = true);
+    void drawPanFrame(QPainter& painter) const;
     void resetViewportGesture();
     void repaintPdfRegion(const QRegion& dirty);
     

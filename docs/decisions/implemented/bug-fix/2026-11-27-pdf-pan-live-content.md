@@ -49,6 +49,8 @@ DPR 1.25/1.5 的截图严格像素比较失败；增量裁剪现在按物理像�
 
 ## Related records
 
+- [环形手势截图](../architecture/2026-12-01-circular-pan-frame.md)：替换线性截图移动，实时加载、场景层次和生命周期继续适用。
+
 - [像素存储与局部合成](../architecture/2026-12-01-pdf-raster-storage-and-composition.md)：PDF 结果到达使用随截图移动的局部脏区，全局失效仍刷新全图。
 
 - [一页与一屏预取及回看缓存](../architecture/2026-12-01-pdf-read-ahead-and-return-cache.md)：新露出条带立即合成，33 ms timer 继续合并内容更新；增加定时刷新前的呈现检查，修正本篇测试范围的遗漏。

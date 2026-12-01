@@ -192,6 +192,19 @@ function runtimeFingerprint(directory) {
   return entries.length ? sha(JSON.stringify(entries.sort((a, b) => a[0].localeCompare(b[0])))) : null;
 }
 
+export function runVariants(options, cases) {
+  if (options['pan-frame-pair']) {
+    assert(!options.against && !options.label, '--pan-frame-pair cannot be combined with --against or --label');
+    assert(cases.every(test => ['hand', 'hand-read', 'hand-scroll', 'hand-review', 'hand-review-scroll'].includes(test.scenario)),
+      '--pan-frame-pair requires hand scenarios (select a case or use pan-suite.mjs)');
+    return ['linear', 'circular'].map((storage, i) => ({ label: i ? 'candidate' : 'baseline',
+      path: path.resolve(options.exe), pan_frame_storage: storage }));
+  }
+  const binaries = [{ label: options.label ?? 'baseline', path: path.resolve(options.exe) }];
+  if (options.against) binaries.push({ label: 'candidate', path: path.resolve(options.against) });
+  return binaries;
+}
+
 function run(options) {
   assert(options.exe && options.suite && options.out, 'run requires --exe, --suite and --out');
   const suitePath = path.resolve(options.suite), suite = readJson(suitePath);
@@ -202,8 +215,7 @@ function run(options) {
   assert(Number.isInteger(repeat) && repeat >= 1 && repeat <= 100, '--repeat must be 1..100');
   const cases = suite.cases.filter(test => !options.case || test.id === options.case);
   assert(cases.length, 'No matching cases');
-  const binaries = [{ label: options.label ?? 'baseline', path: path.resolve(options.exe) }];
-  if (options.against) binaries.push({ label: 'candidate', path: path.resolve(options.against) });
+  const binaries = runVariants(options, cases);
   assert(new Set(binaries.map(b => b.label)).size === binaries.length, 'Labels must differ');
   for (const binary of binaries) {
     assert(fs.statSync(binary.path).isFile(), 'Executable is not a file');
@@ -232,6 +244,7 @@ function run(options) {
       const args = ['--benchmark-pdf', doc.absolutePath, '--benchmark-output', nativeFile, '--benchmark-scenario', test.scenario];
       if (test.dark) args.push('--benchmark-dark');
       if (options['no-coverage']) args.push('--benchmark-no-coverage');
+      if (binary.pan_frame_storage === 'linear') args.push('--benchmark-linear-pan-frame');
       console.log(`${stem} ...`);
       // libuv maps windowsHide to SW_HIDE for GUI windows too. This benchmark
       // needs an exposed desktop window to receive paint events.
@@ -243,6 +256,8 @@ function run(options) {
         result = { schema: 1, protocol: PROTOCOL, status: 'invalid_result', metrics: {}, error: error.message };
       }
       if (child.status !== 0 && result.status === 'ok') result.status = 'process_failed';
+      if (binary.pan_frame_storage && result.status === 'ok'
+          && result.pan_frame_storage !== binary.pan_frame_storage) result.status = 'invalid_pan_frame_storage';
       result.run = { case: test.id, label: binary.label, iteration: iteration + 1, pdf_sha256: doc.sha256, binary_sha256: binary.sha256, runtime_sha256: binary.runtime_sha256, runner_sha256: runnerHash, machine, exit_code: child.status, signal: child.signal, error: child.error?.message ?? null, preflight: campaign.preflight };
       writeJson(path.join(output, `${stem}.json`), result);
       if (child.stderr || child.stdout) fs.writeFileSync(path.join(output, `${stem}.log`), `${child.stdout ?? ''}\n${child.stderr ?? ''}`, { flag: 'wx' });
@@ -330,7 +345,7 @@ function main() {
   const [command, ...args] = process.argv.slice(2);
   const allowed = {
     generate: ['out', 'pdf'],
-    run: ['exe', 'suite', 'out', 'repeat', 'case', 'label', 'against', 'no-coverage'],
+    run: ['exe', 'suite', 'out', 'repeat', 'case', 'label', 'against', 'no-coverage', 'pan-frame-pair'],
     compare: ['baseline', 'candidate', 'out', 'baseline-label', 'candidate-label'],
   };
   assert(allowed[command], 'Usage: node bench.mjs generate|run|compare [options]. See README.md.');
@@ -339,7 +354,7 @@ function main() {
     assert(args[i].startsWith('--'), `Unexpected argument ${args[i]}`);
     const key = args[i].slice(2);
     assert(allowed[command].includes(key) && !(key in options), `Unknown or duplicate option --${key}`);
-    if (key === 'no-coverage') options[key] = true;
+    if (key === 'no-coverage' || key === 'pan-frame-pair') options[key] = true;
     else { assert(i + 1 < args.length && !args[i + 1].startsWith('--'), `Missing value for --${key}`); options[key] = args[++i]; }
   }
   if (command === 'generate') generate(options);

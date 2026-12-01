@@ -41,6 +41,8 @@ private:
     Clock::time_point start;
 };
 
+enum class PanStage { Move, Compose, Present };
+
 class PaintSink {
 public:
     virtual ~PaintSink() = default;
@@ -53,6 +55,26 @@ public:
     virtual void panFrameEnd() = 0;
     // Optional on older reference builds: records the exact presented offset.
     virtual void panFramePresent(const QPoint&, qreal) {}
+    virtual void panFramePart(const QPoint&) {}
+    virtual void panStage(PanStage, std::uint64_t) {}
+    virtual bool linearPanFrame() const { return false; }
+};
+
+// GUI-only stage timers. No clocks or hooks exist in ordinary builds.
+class PanSample {
+    using Clock = std::chrono::steady_clock;
+    PaintSink* sink;
+    PanStage stage;
+    Clock::time_point start;
+public:
+    PanSample(PaintSink* target, PanStage value)
+        : sink(measuring.load(std::memory_order_relaxed) ? target : nullptr), stage(value) {
+        if (sink) start = Clock::now();
+    }
+    ~PanSample() {
+        if (sink) sink->panStage(stage, std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now() - start).count());
+    }
 };
 }
 #endif

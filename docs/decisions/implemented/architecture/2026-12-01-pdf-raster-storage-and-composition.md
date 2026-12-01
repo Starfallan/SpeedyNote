@@ -57,6 +57,8 @@ API 依据为 MuPDF 官方 [pixmap.h](https://github.com/ArtifexSoftware/mupdf/b
 
 ## Related records
 
+- [环形手势截图](2026-12-01-circular-pan-frame.md)：沿用本篇的局部脏区和 PDF 像素存储，分页拖动改为环形截图复用，消除截图内部整屏搬移。
+
 已检索 proposed/implemented/rejected 的 PDF 记录。以下四篇部分重叠并互链；请求生命周期、可见需求调度、Benchmark 以及手动测试政策继续适用。无完全吸收或需归档的记录，被拒的初版预览方案保持不采用。
 
 - [性能优先提案](../../proposed/architecture/2026-11-27-pdf-performance-first.md)：实现其中减少复制、局部更新和重复绘制的部分，整体性能验收仍未完成。

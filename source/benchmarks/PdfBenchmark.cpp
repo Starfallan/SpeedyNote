@@ -20,6 +20,7 @@
 #include <QTimer>
 #include <QTransform>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <vector>
@@ -104,7 +105,18 @@ public:
     QRegion frameDirty, frameDrawn, frameSharp;
     bool updatingFrame = false;
     qreal frameDpr = 1;
+    QPoint frameStorageTranslation;
     QPointF lastPan;
+    std::array<std::uint64_t, 3> panStageNanoseconds{};
+    std::array<std::uint64_t, 3> panStageCalls{};
+    bool linearPanStorage = false;
+    bool linearPanFrame() const override { return linearPanStorage; }
+    void panStage(PdfBenchmark::PanStage stage, std::uint64_t ns) override {
+        if (!recording) return;
+        const auto index = static_cast<std::size_t>(stage);
+        panStageNanoseconds[index] += ns;
+        ++panStageCalls[index];
+    }
     qreal lastZoom = 0;
     double lastFrameAt = -1, firstContentAt = -1, firstReadableAt = -1, firstSharpAt = -1;
     double missing = 1, unsharp = 1;
@@ -149,7 +161,7 @@ public:
         if (!recording || !measureCoverage) return;
         if (updatingFrame) {
             const QTransform physical = QTransform::fromScale(frameDpr, frameDpr);
-            const QRegion r(physical.mapRect(rect).toAlignedRect());
+            const QRegion r(physical.mapRect(rect).translated(-frameStorageTranslation).toAlignedRect());
             frameDrawn += r;
             if (dpi >= requiredPdfDpi() * 0.99) frameSharp += r;
             return;
@@ -163,6 +175,7 @@ public:
         if (!recording || !measureCoverage) return;
         updatingFrame = true;
         frameDpr = dpr;
+        frameStorageTranslation = QPoint();
         const QRegion bounds(m_gesture.cachedFrame.rect());
         snapshotContent = snapshotContent.translated(shift) & bounds;
         snapshotSharp = snapshotSharp.translated(shift) & bounds;
@@ -174,6 +187,9 @@ public:
         snapshotContent = (snapshotContent - frameDirty) + (frameDrawn & frameDirty);
         snapshotSharp = (snapshotSharp - frameDirty) + (frameSharp & frameDirty);
         updatingFrame = false;
+    }
+    void panFramePart(const QPoint& storageTranslation) override {
+        frameStorageTranslation = storageTranslation;
     }
     bool hasPresentedPanShift = false;
     QPoint presentedPanShift;
@@ -262,11 +278,16 @@ int run(QApplication& app) {
     const QString scenario = value("--benchmark-scenario", "scroll");
     const bool dark = args.contains("--benchmark-dark");
     const bool coverage = !args.contains("--benchmark-no-coverage");
+    const bool linearPanFrame = args.contains("--benchmark-linear-pan-frame");
     const bool review = scenario == "hand-review" || scenario == "hand-review-scroll";
     const bool hand = scenario == "hand" || scenario == "hand-read" || scenario == "hand-scroll" || review;
     const bool reading = scenario == "hand-read" || scenario == "hand-scroll" || review;
     const double travelMs = reading ? 6000 : 3000;
     const bool high = scenario == "pan" || scenario == "hand" || scenario == "hand-read" || scenario == "hand-review";
+    if (linearPanFrame && !hand) {
+        qWarning("Linear pan comparison requires a hand scenario");
+        return 2;
+    }
     if (output.isEmpty() || QFileInfo::exists(output) || !QFileInfo(input).isFile()
         || !QStringList{"scroll", "pan", "hand", "jump", "hand-read", "hand-scroll",
                         "hand-review", "hand-review-scroll"}.contains(scenario)) {
@@ -295,6 +316,7 @@ int run(QApplication& app) {
 
     std::unique_ptr<Document> document;
     PdfBenchmarkViewport viewport; // Destroyed before its Document.
+    viewport.linearPanStorage = linearPanFrame;
     viewport.measureCoverage = coverage;
     viewport.resize(1024, 640);
     viewport.setWindowTitle("SpeedyNote PDF benchmark — keep this window visible");
@@ -376,11 +398,22 @@ int run(QApplication& app) {
             {"sampled_max_pending", maxPending}, {"missed_driver_ticks", missedTicks}
         };
         QJsonArray lateness;
+        const char* stageNames[] = {"pan_move", "pan_compose", "pan_present"};
+        for (std::size_t i = 0; i < viewport.panStageCalls.size(); ++i) {
+            // References without these optional hooks must not report zero cost.
+            if (!viewport.panStageCalls[i]) continue;
+            metrics.insert(QString::fromLatin1(stageNames[i]) + "_ms",
+                viewport.panStageNanoseconds[i] / 1e6);
+            metrics.insert(QString::fromLatin1(stageNames[i]) + "_calls",
+                double(viewport.panStageCalls[i]));
+        }
         for (double delay : late) lateness.append(delay);
         QJsonObject result{
             {"schema", 1}, {"protocol", "speedynote-pdf-v1"}, {"status", resultStatus},
             {"instrumentation", SPEEDYNOTE_PDF_BENCHMARK_HASH},
             {"scenario", scenario}, {"dark", dark}, {"zoom", high ? 4.0 : 1.0},
+            {"pan_frame_storage", !hand ? "not_applicable" : !viewport.panStageCalls[0] ? "legacy"
+                : linearPanFrame ? "linear" : "circular"},
             {"coverage_enabled", coverage}, {"input", input}, {"cache_state", "fresh_process_os_uncontrolled"},
             {"page_count", document ? document->pageCount() : 0}, {"environment", environment},
             {"metrics", metrics}, {"motion_start_ms", optional(motionStart)},

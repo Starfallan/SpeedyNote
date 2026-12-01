@@ -7,6 +7,7 @@
 #include "DarkModeUtils.h"
 #include "../pdf/MuPdfProvider.h"
 #include "../objects/ImageObject.h"
+#include "../objects/TextBoxObject.h"
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -276,6 +277,15 @@ class PdfRenderLifecycleTests {
         return image;
     }
 
+    static QImage panFrameImage(DocumentViewport& view) {
+        QImage image(view.m_gesture.cachedFrame.size(), QImage::Format_RGB32);
+        image.setDevicePixelRatio(view.m_gesture.frameDevicePixelRatio);
+        image.fill(Qt::yellow); // Detect holes between wrapped parts.
+        QPainter painter(&image);
+        view.drawPanFrame(painter);
+        return image;
+    }
+
     static void livePan(const QString& path, Checks& c, bool tiled) {
         auto document = open(path, c);
         if (!document) return;
@@ -333,7 +343,7 @@ class PdfRenderLifecycleTests {
         view.m_panOffset = view.m_gesture.startPan;
         const QImage expected = canvasImage(view, view.m_gesture.frameDevicePixelRatio);
         view.m_panOffset = actualPan;
-        c.compareImages(view.m_gesture.cachedFrame.toImage().convertToFormat(QImage::Format_RGB32), expected,
+        c.compareImages(panFrameImage(view), expected,
                 QStringLiteral("held snapshot matches normal PDF, ink and object composition"));
 
         // Refresh-only invalidation works while the finger remains stationary.
@@ -389,7 +399,7 @@ class PdfRenderLifecycleTests {
             }
             c.check(aligned && QLineF(view.m_gesture.startPan, origin).length() < .000001,
                     "fractional-DPR round trip preserves origin and bounds subpixel residual");
-            c.compareImages(view.m_gesture.cachedFrame.toImage().convertToFormat(QImage::Format_RGB32),
+            c.compareImages(panFrameImage(view),
                     canvasImage(view, dpr), QStringLiteral("scrolled strips match a fresh canvas at DPR %1").arg(dpr));
             view.resetViewportGesture();
         }
@@ -442,7 +452,7 @@ class PdfRenderLifecycleTests {
                 view.refreshPanFrame(true);
                 const QPointF demand = view.m_panOffset;
                 view.m_panOffset = view.m_gesture.startPan;
-                c.compareImages(view.m_gesture.cachedFrame.toImage().convertToFormat(QImage::Format_RGB32),
+                c.compareImages(panFrameImage(view),
                     canvasImage(view, dpr), QStringLiteral("local damage follows pan at DPR %1").arg(dpr));
                 view.m_panOffset = demand;
                 c.check(view.m_gesture.panFrameDamage.isEmpty(), "refresh consumes local damage");
@@ -458,6 +468,91 @@ class PdfRenderLifecycleTests {
         }
         view.setDocument(nullptr);
     }
+
+#ifdef SPEEDYNOTE_PDF_BENCHMARK
+    static void panCircularStorage(const QString& path, Checks& c) {
+        struct LinearSink final : PdfBenchmark::PaintSink {
+            void pdfDraw(const QRectF&, qreal) override {}
+            void panFrameBegin(const QPoint&, const QRegion&, qreal) override {}
+            void panFrameEnd() override {}
+            bool linearPanFrame() const override { return true; }
+        } linearSink;
+        auto document = open(path, c);
+        if (!document) return;
+        for (int i = 0; i < document->pageCount(); ++i) {
+            document->page(i)->backgroundType = Page::BackgroundType::Grid;
+            document->page(i)->gridSpacing = 19;
+        }
+        auto object = std::make_unique<TextBoxObject>();
+        object->position = QPointF(70, 100);
+        object->size = QSizeF(480, 180);
+        object->text = QStringLiteral("Wrapped snapshot: text, alpha and borders\n0123456789");
+        object->backgroundColor = QColor(230, 170, 40, 100);
+        document->page(0)->addObject(std::move(object));
+        VectorStroke stroke;
+        stroke.color = QColor(180, 20, 110, 140);
+        stroke.baseThickness = 9;
+        stroke.points = {{QPointF(40, 120), 1.0, 0}, {QPointF(530, 260), 1.0, 0}};
+        stroke.updateBoundingBox();
+        document->page(0)->layer(0)->addStroke(stroke);
+
+        DocumentViewport circular, linear;
+        prepare(circular, document.get());
+        prepare(linear, document.get());
+        linear.m_pdfBenchmarkSink = &linearSink;
+        for (bool dark : {false, true}) for (qreal dpr : {1.0, 1.25, 1.5, 2.0}) {
+            for (auto* view : {&circular, &linear}) {
+                view->resize(643, 361); // Fractional DPR produces non-integral logical frame edges.
+                view->setDarkMode(dark);
+                view->m_panOffset = view->pagePosition(0) + QPointF(10, 10);
+                view->m_scrollActive = true;
+                view->m_focusCacheSuspended = true;
+                const QPixmap frame = QPixmap::fromImage(canvasImage(*view, dpr));
+                auto& gesture = view->m_gesture;
+                gesture.activeType = DocumentViewport::ViewportGestureState::Pan;
+                gesture.startZoom = view->zoomLevel();
+                gesture.startPan = gesture.targetPan = gesture.panFrameOrigin = view->m_panOffset;
+                gesture.frameDevicePixelRatio = dpr;
+                gesture.cachedFrame = frame;
+            }
+            const QPointF origin = circular.m_panOffset;
+            const QSize originalSize = circular.m_gesture.cachedFrame.size();
+            int step = 0;
+            // Both axes wrap, cross a page gap, reverse, move more than a frame,
+            // and return. The linear path is an independent pixel arrangement.
+            for (const QPointF travel : {QPointF(.1, .2), QPointF(7.3, 15.7), QPointF(200.1, 90.3),
+                    QPointF(-19.7, -11.3), QPointF(300, 270), QPointF(630.1, 359.7),
+                    QPointF(645, 364), QPointF(400, 1100), QPointF(-700, -800),
+                    QPointF(95.3, 150.7), QPointF(4.7, 8.3), QPointF(0, 0)}) {
+                for (auto* view : {&circular, &linear}) {
+                    view->updatePanGesture(origin + travel - view->m_gesture.targetPan);
+                    view->m_gestureTimeoutTimer->stop();
+                    view->m_panFrameTimer->stop();
+                    if (step == 3 || step == 9) {
+                        // Damage spans the storage seam and is delayed across another move.
+                        view->repaintPdfRegion(QRegion(QRect(0, 0, 500, 200)));
+                        view->refreshPanFrame(false);
+                    }
+                    if (step == 6) view->schedulePanFrameRefresh(true);
+                    view->m_panFrameTimer->stop();
+                    view->refreshPanFrame(true);
+                }
+                c.compareImages(panFrameImage(circular), panFrameImage(linear),
+                    QStringLiteral("circular vs linear pan: DPR %1 dark %2 step %3").arg(dpr).arg(dark).arg(step));
+                c.check(circular.m_gesture.cachedFrame.size() == originalSize,
+                        "circular snapshot retains exactly the original pixel dimensions");
+                ++step;
+            }
+            for (auto* view : {&circular, &linear}) {
+                view->resetViewportGesture();
+                c.check(view->m_gesture.panFrameStorageOrigin.isNull(), "reset clears circular storage origin");
+            }
+        }
+        linear.m_pdfBenchmarkSink = nullptr;
+        circular.setDocument(nullptr);
+        linear.setDocument(nullptr);
+    }
+#endif
 
     static void tileOverdraw(const QString& path, Checks& c) {
         auto document = open(path, c);
@@ -1167,6 +1262,9 @@ public:
         panPixelAlignment(pdfPath, c);
         panBeforeTimer(pdfPath, c);
         panLocalDamage(pdfPath, c);
+#ifdef SPEEDYNOTE_PDF_BENCHMARK
+        panCircularStorage(pdfPath, c);
+#endif
         tileOverdraw(pdfPath, c);
         rasterOwnership(pdfPath, c);
         textClipPreservation(c);

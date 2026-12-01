@@ -23,7 +23,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot read candidate revision.' }
 # A shallow Actions checkout may not contain Step5. Fetch only that commit.
 & git -C $referenceRoot fetch --no-tags --depth=1 origin $referenceRevision
 if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch the Step5 reference.' }
-$allowedFiles = $referenceFiles + @('source/benchmarks/PdfBenchmark.cpp', 'source/benchmarks/PdfBenchmarkSupport.h')
+$allowedFiles = $referenceFiles + @('source/benchmarks/PdfBenchmark.cpp', 'source/benchmarks/PdfBenchmarkSupport.h',
+    'source/core/PanFrameGeometry.h') # New header is unused by restored Step5 viewport sources.
 $changedFiles = & git -C $referenceRoot diff --name-only $referenceRevision HEAD -- source CMakeLists.txt
 if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect reference scope.' }
 if (@($changedFiles | Where-Object { $_ -notin $allowedFiles }).Count -ne 0) {

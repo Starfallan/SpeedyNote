@@ -2,9 +2,29 @@
 
 用于比较 `2f65852` 的 PDF 渲染行为与后续优化，覆盖打开文档、普通连续滚动、高倍页内移动、手形拖动、反向回看、跳页及深色模式。使用真实 `DocumentViewport`、MuPDF、缓存、worker 和 Qt 桌面事件循环；没有替换渲染器或修改调度策略。
 
-**当前状态：工具测试通过；用户已运行 Actions 构建的 `68ac33a` 基线程序，但首次 smoke 为 `initial_timeout`，尚无有效 baseline。** Windows runner 的隐藏窗口参数已修正，需用原基线程序重新测量。第一步优化经 `c260c0d` 修正测试编译错误后，x86_64 / ARM64 原生编译已通过；功能测试因原脚本要求未部署的 offscreen 插件而超时，改用包内 Windows 插件后待本机验证。新增开关默认关闭，普通构建不包含测量代码。
+**当前状态：已有 baseline 至 Step5 用户报告，Step6 已完成同依赖配对测量；环形截图候选增加同程序 A/B，原生验证结果见对应决策记录。** 早期 smoke 的 `initial_timeout` 曾受隐藏窗口参数影响，runner 已修正。Benchmark 必须使用真实桌面窗口；功能检查使用包内 Windows 插件手动执行。构建开关默认关闭，普通构建不包含测量代码。
 
 ## 通过现有 GitHub Actions 构建
+
+### 环形手势截图的同程序对照
+
+最新候选将分页手势截图保存为环形像素存储。`--pan-frame-pair` 在同一个 exe 内交替使用旧的线性 `QPixmap::scroll()` 和新的环形方式，分别标记 `baseline` / `candidate`；它比较截图存储方式，不代表完整历史 Step6/Step5 应用。DLL、PDF、计时和其他应用逻辑完全相同。普通构建不包含线性对照开关。
+
+构建时只需勾选 `pdf_benchmark`，无需勾选 `pdf_pan_reference` 或再编译第二份 exe。下载后可执行：
+
+```powershell
+node benchmarks/pdf/pan-suite.mjs out/pdf-benchmark/corpus-real/suite.json out/pdf-benchmark/circular-pan-suite.json
+node benchmarks/pdf/bench.mjs run --exe ./speedynote.exe --pan-frame-pair --suite out/pdf-benchmark/circular-pan-suite.json --out out/pdf-benchmark/circular-pan-read --case real-hand-read --repeat 5
+node benchmarks/pdf/bench.mjs compare --baseline out/pdf-benchmark/circular-pan-read --candidate out/pdf-benchmark/circular-pan-read --out out/pdf-benchmark/circular-pan-read-comparison.json
+```
+
+固定样本使用 `vector-hand-read`；普通缩放使用 `text-hand-scroll`，频繁回看使用 `vector-hand-review` / `real-hand-review`。每个 run 使用新的输出目录。该开关只接受 hand 场景，不能同时传 `--against` 或 `--label`。报告会验证程序实际选择的存储方式，旧程序忽略开关不会被当成有效对照。
+
+新增 `pan_move_ms`、`pan_compose_ms`、`pan_present_ms` 及对应 calls 分别统计截图位置更新（线性模式含像素搬移）、新条带/脏区合成、最终绘制；单位为累计 wall time，计入原 paint 耗时，不能与 CPU 时间相加。环形合成可能多次遍历场景，最终绘制可能增加到四次，因此不能仅以 move 降低判定性能通过。需要同时看 CPU、paint P99、内容缺失和 RSS。未调用新计时钩子的旧参考不输出这些指标，避免将未测量记成零。
+
+生命周期检查仍通过下载后的 `--test-pdf-render-lifecycle` 手动执行，不是 Actions 上传包的前置条件。
+
+### 构建操作
 
 1. 将包含本目录及原生入口的改动提交到测试分支并推送。
 2. 打开 **Actions → Build SpeedyNote Windows Installer → Run workflow**，选择该分支，勾选 `pdf_benchmark`。

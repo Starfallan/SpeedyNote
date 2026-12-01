@@ -5478,9 +5478,14 @@ void DocumentViewport::refreshPanFrame(bool includeContent)
         {
             if (fullRefresh) m_gesture.panFrameStorageOrigin = QPoint();
             else if (!shift.isNull()) {
-                m_gesture.panFrameStorageOrigin = PanFrameGeometry::shiftedOrigin(
-                    m_gesture.panFrameStorageOrigin, shift, frameRect.size());
-                exposed = QRegion(frameRect) - frameRect.translated(shift);
+                const QRect retained = frameRect.intersected(frameRect.translated(shift));
+                // With no retained pixels, use one contiguous paint. Besides
+                // avoiding four scene visits, this keeps a full replacement
+                // on the same transform as a fresh canvas (important for
+                // interpolated image edges at fractional DPR).
+                m_gesture.panFrameStorageOrigin = retained.isEmpty() ? QPoint()
+                    : PanFrameGeometry::shiftedOrigin(m_gesture.panFrameStorageOrigin, shift, frameRect.size());
+                exposed = QRegion(frameRect) - retained;
             }
         }
     }
@@ -5524,9 +5529,14 @@ void DocumentViewport::refreshPanFrame(bool includeContent)
             if (m_pdfBenchmarkSink)
                 m_pdfBenchmarkSink->panFramePart(part.storage.topLeft() - part.screen.topLeft());
 #endif
+            // Page borders extend beyond the page rectangle. A wrapped strip
+            // may contain only that outer antialiased edge; include it in
+            // scene culling while preserving the exact physical paint clip.
+            const int cullMargin = qCeil(.5 + 1.0 / dpr);
             const QRect localDirty = QRectF(clipped.boundingRect().x() / dpr,
                 clipped.boundingRect().y() / dpr, clipped.boundingRect().width() / dpr,
-                clipped.boundingRect().height() / dpr).toAlignedRect().intersected(rect());
+                clipped.boundingRect().height() / dpr).toAlignedRect()
+                    .adjusted(-cullMargin, -cullMargin, cullMargin, cullMargin).intersected(rect());
             renderCanvas(framePainter, localDirty);
             framePainter.restore();
         }

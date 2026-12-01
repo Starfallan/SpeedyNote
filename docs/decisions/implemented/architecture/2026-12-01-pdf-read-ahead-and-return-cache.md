@@ -30,6 +30,8 @@ Benchmark 新增 `hand-review` 与 `hand-review-scroll`，12 秒内多次前进�
 
 `3da5d13` 在一次 Actions 中完成 x86_64/ARM64 编译和同探针 Step4 对照上传。下载后本机手动执行 428 项，默认 125% 与 100% 各有两项 pre-timer 标记图比较失败，差异限于同一水平标记的一行 738 个像素；150% 在另一位置出现同类差异，200% 为 428/428。纸色、页缝、预取、回看及其余检查通过。标记图原为 128×256 小位图拉伸到非整数 A4 页面，严格比较混入平移重采样差异；测试改用物理像素等大的标记和各 DPR 可对齐的页面尺寸，继续严格相等。原失败报告及图片保留在 `out/pdf-benchmark/step5-package-check`。修订后原生复验结果另行记录，不能用 200% 通过替代其他比例。
 
+`e277d62` 的第二次 Actions 构建完成 x86_64/ARM64 编译及上传；下载 x86_64 后分别设置 `QT_SCREEN_SCALE_FACTORS=1/1.25/1.5/2` 手动执行，四次均为 428/428、diagnostics 为空。报告保存在 `out/pdf-benchmark/step5-final-package-check/pdf-lifecycle-dpr-*.json`，候选 SHA256 为 `b045724fe15c0955cf146ab41575005cb5b1cf8b9e77c731bd01f39cfd412297`。第一次包中的同探针 Step4 对照手动检查为 371/371。Node 工具 8/8、PowerShell 语法及参考脚本成功/失败恢复检查、文档校验通过。两次 Actions 均未执行 PDF 生命周期检查；Surface 性能与 ARM64 运行期未验证。
+
 ## Alternatives considered
 
 - 仅即时填纸色：成本低，可消除颜色交替，但已缓存文字仍等截图更新，未满足用户对阅读内容的要求。

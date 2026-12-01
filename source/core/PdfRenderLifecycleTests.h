@@ -549,6 +549,11 @@ class PdfRenderLifecycleTests {
     static void panBeforeTimer(const QString& path, Checks& c) {
         auto document = open(path, c);
         if (!document) return;
+        // Exact screen-resolution markers isolate presentation from resampling
+        // a tiny bitmap over a fractional A4 rectangle. Page edges align at all
+        // tested 100/125/150/200 percent display scales.
+        for (int i = 0; i < document->pageCount(); ++i)
+            document->setPageSize(i, QSizeF(800, 1120));
         DocumentViewport view;
         view.setAttribute(Qt::WA_DontShowOnScreen);
         view.show();
@@ -561,11 +566,13 @@ class PdfRenderLifecycleTests {
                 entry.sourceId = document->page(i)->pdfSourceId;
                 entry.pageIndex = document->page(i)->pdfPageNumber;
                 entry.dpi = view.effectivePdfDpi();
-                entry.pixmap = QPixmap(128, 256);
+                const qreal scale = view.zoomLevel() * view.devicePixelRatioF();
+                entry.pixmap = QPixmap(qRound(800 * scale), qRound(1120 * scale));
                 entry.pixmap.fill(view.paperColorForPage(document->page(i)));
                 QPainter marks(&entry.pixmap);
-                for (int y = 8; y < 256; y += 16)
-                    marks.fillRect(QRect(8, y, 100, 4), dark ? Qt::white : Qt::black);
+                for (int y = 8; y < 1120; y += 16)
+                    marks.fillRect(QRect(qRound(8 * scale), qRound(y * scale),
+                        qRound(600 * scale), qRound(4 * scale)), dark ? Qt::white : Qt::black);
                 marks.end();
                 view.m_pdfCache.append(entry);
             }

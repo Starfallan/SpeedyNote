@@ -91,6 +91,9 @@ class PdfRenderLifecycleTests {
     }
 
     static void prepare(DocumentViewport& view, Document* document) {
+        // Existing tests isolate demand lifecycle. Dedicated read-ahead checks
+        // below enable speculative work explicitly and exercise its limits.
+        view.m_pdfPrefetchEnabled = false;
         view.resize(640, 360);
         view.setAutoLayoutEnabled(false);
         view.setDocument(document);
@@ -487,6 +490,10 @@ class PdfRenderLifecycleTests {
             view.setPanOffset(view.pagePosition(1) - QPointF(0, 45));
             view.m_scrollSettleTimer->stop();
             c.check(view.visiblePages().size() == 2, "tile retention test spans two reordered pages");
+        } else {
+            view.setPanOffset(view.pagePosition(1) - QPointF(0, 45));
+            view.m_scrollSettleTimer->stop();
+            c.check(view.visiblePages().size() == 2, "page retention test spans two reordered pages");
         }
         view.updatePdfCacheCapacity();
         view.m_pdfPreloadTimer->stop();
@@ -537,6 +544,205 @@ class PdfRenderLifecycleTests {
                     && view.m_pdfTileCache.size() == 1 && view.m_pdfTileCache.first().pageIndex == 2,
                     "exhausted tile cache does not replace visible coverage in a render loop");
         }
+    }
+
+    static void panBeforeTimer(const QString& path, Checks& c) {
+        auto document = open(path, c);
+        if (!document) return;
+        DocumentViewport view;
+        view.setAttribute(Qt::WA_DontShowOnScreen);
+        view.show();
+        prepare(view, document.get());
+        for (bool dark : {false, true}) {
+            view.setDarkMode(dark);
+            view.m_pdfPreloadTimer->stop();
+            for (int i = 0; i < document->pageCount(); ++i) {
+                PdfCacheEntry entry;
+                entry.sourceId = document->page(i)->pdfSourceId;
+                entry.pageIndex = document->page(i)->pdfPageNumber;
+                entry.dpi = view.effectivePdfDpi();
+                entry.pixmap = QPixmap(128, 256);
+                entry.pixmap.fill(view.paperColorForPage(document->page(i)));
+                QPainter marks(&entry.pixmap);
+                for (int y = 8; y < 256; y += 16)
+                    marks.fillRect(QRect(8, y, 100, 4), dark ? Qt::white : Qt::black);
+                marks.end();
+                view.m_pdfCache.append(entry);
+            }
+            // Start near a page boundary, then cross it in both directions.
+            view.setPanOffset(view.pagePosition(1) - QPointF(0, view.height() * .7));
+            view.beginPanGesture();
+            const QPointF origin = view.m_gesture.targetPan;
+            for (qreal travel : {24.5, 80.0, 220.5, 91.0, 12.5, -40.0, 0.0}) {
+                view.updatePanGesture(origin + QPointF(0, travel) - view.m_gesture.targetPan);
+                view.m_panFrameTimer->stop();
+                view.m_gesture.panFrameRefreshDue = false;
+                // Force a content update to remain pending: only the exposed
+                // strips may be repainted before the timer in this paint.
+                view.m_gesture.panFrameDirty = true;
+                const QImage actual = view.grabOpaqueViewport().toImage().convertToFormat(QImage::Format_RGB32);
+                const QPointF actualPan = view.m_panOffset;
+                view.m_panOffset = view.m_gesture.startPan;
+                const QImage expected = canvasImage(view, view.devicePixelRatioF());
+                view.m_panOffset = actualPan;
+                c.compareImages(actual, expected, QStringLiteral("pre-timer pan paper, gap and cached PDF (%1, %2)")
+                    .arg(dark).arg(travel));
+                c.check(view.m_gesture.panFrameDirty && !view.m_gesture.panFrameRefreshDue,
+                        "exposed-strip presentation does not consume a deferred full content refresh");
+            }
+            view.endPanGesture();
+            view.m_pdfPreloadTimer->stop();
+        }
+        view.setDocument(nullptr);
+    }
+
+    static void readAhead(const QString& path, Checks& c, bool tiled) {
+        auto document = open(path, c);
+        if (!document) return;
+        document->page(1)->pdfPageNumber = 1;
+        DocumentViewport view;
+        prepare(view, document.get());
+        view.resize(800, 640);
+        view.setZoomLevel(tiled ? 4.0 : 1.0);
+        view.setPanOffset(view.pagePosition(tiled ? 0 : 1));
+        view.m_scrollSettleTimer->stop();
+        view.m_pdfPrefetchEnabled = true;
+        view.m_pdfReadDirection = QPoint(0, 1);
+        const QString source = document->page(0)->pdfSourceId;
+        view.doAsyncPdfPreload();
+        c.check(view.m_activePdfWatchers.size() == 1 && !view.m_pdfRenderSpeculative,
+                "visible PDF work precedes read-ahead");
+        c.check(waitUntil([&] {
+            return view.m_activePdfWatchers.isEmpty() && !view.m_pdfPreloadTimer->isActive();
+        }), "read-ahead finishes without polling or scroll settle");
+        if (tiled) {
+            const QRectF forward = view.pdfPrefetchRect().translated(-view.pagePosition(0));
+            c.check(view.missingPdfRegions(document->page(0), forward).isEmpty(),
+                    "high zoom prepares the next screen at the current DPI");
+            const int entries = view.m_pdfTileCache.size();
+            const QPointF origin = view.panOffset();
+            bool reused = true;
+            for (qreal y : {8.0, 16.0, 8.0, 0.0, 16.0, 24.0, 8.0}) {
+                view.setPanOffset(origin + QPointF(0, y));
+                view.doAsyncPdfPreload();
+                reused &= view.m_activePdfWatchers.isEmpty() && view.m_pdfTileCache.size() == entries;
+            }
+            c.check(reused, "small down-up-down reading reuses the prepared regions");
+        } else {
+            c.check(!view.lookupCachedPdfPage(source, 1, view.effectivePdfDpi()).isNull()
+                    && !view.lookupCachedPdfPage(source, 2, view.effectivePdfDpi()).isNull()
+                    && view.lookupCachedPdfPage(source, 0, view.effectivePdfDpi()).isNull(),
+                    "ordinary scrolling prepares exactly one forward page");
+            view.setPanOffset(view.pagePosition(2));
+            view.doAsyncPdfPreload();
+            view.setPanOffset(view.pagePosition(1));
+            // Suppress new backward speculation to isolate return-cache reuse.
+            view.m_pdfPrefetchEnabled = false;
+            view.doAsyncPdfPreload();
+            c.check(view.m_activePdfWatchers.isEmpty()
+                    && !view.lookupCachedPdfPage(source, 1, view.effectivePdfDpi()).isNull(),
+                    "returning to the previous page reuses its cached image");
+        }
+        view.m_pointerActive = true;
+        c.check(!view.canPrefetchPdf(), "pen contact suppresses new speculative PDF work");
+        view.m_pointerActive = false;
+        view.setDocument(nullptr);
+    }
+
+    static void prefetchCancellation(const QString& path, Checks& c) {
+        auto document = open(path, c);
+        if (!document) return;
+        document->page(1)->pdfPageNumber = 1;
+        DocumentViewport view;
+        prepare(view, document.get());
+        view.setPanOffset(view.pagePosition(1));
+        view.m_scrollSettleTimer->stop();
+        view.m_pdfPrefetchEnabled = true;
+        PdfCacheEntry current;
+        current.sourceId = document->page(1)->pdfSourceId;
+        current.pageIndex = 1; current.dpi = view.effectivePdfDpi();
+        current.pixmap = QPixmap(1, 1); current.pixmap.fill(Qt::white);
+        view.m_pdfCache.append(current);
+        WorkerGate gate;
+        if (!gate.ready()) { c.check(false, "prefetch cancellation worker gate starts"); return; }
+        view.doAsyncPdfPreload();
+        const auto obsolete = view.m_pdfRenderObsolete;
+        c.check(view.m_activePdfWatchers.size() == 1 && view.m_pdfRenderSpeculative
+                && view.m_pdfRenderPageIndex == 2,
+                "one queued forward page is admitted after visible coverage");
+        view.setPanOffset(view.pagePosition(1) + QPointF(0, 5));
+        c.check(obsolete && !obsolete->load(), "small continuing movement preserves forward prefetch");
+        view.setPanOffset(view.pagePosition(1) - QPointF(0, 64));
+        view.m_scrollSettleTimer->stop();
+        c.check(obsolete && obsolete->load(), "reversal cancels queued content outside the new horizon");
+        gate.release();
+        c.check(waitUntil([&] {
+            return view.m_activePdfWatchers.isEmpty() && !view.m_pdfPreloadTimer->isActive();
+        }), "visible return demand progresses after obsolete prefetch");
+        c.check(view.lookupCachedPdfPage(current.sourceId, 2, current.dpi).isNull(),
+                "cancelled queued prefetch is not rendered into the cache");
+        view.setDocument(nullptr);
+    }
+
+    static void readAheadRetention(const QString& path, Checks& c) {
+        auto document = open(path, c);
+        if (!document) return;
+        document->page(1)->pdfPageNumber = 1;
+        DocumentViewport view;
+        prepare(view, document.get());
+        view.setPanOffset(view.pagePosition(1));
+        view.m_pdfPreloadTimer->stop();
+        view.m_scrollSettleTimer->stop();
+        const QString source = document->page(0)->pdfSourceId;
+        QPixmap marker(8, 8);
+        marker.fill(Qt::white);
+        for (int page : {0, 2, 1}) {
+            PdfCacheEntry entry;
+            entry.sourceId = source; entry.pageIndex = page;
+            entry.dpi = view.effectivePdfDpi(); entry.pixmap = marker;
+            view.m_pdfCache.append(entry);
+        }
+        view.lookupCachedPdfPage(source, 0, view.effectivePdfDpi(), true);
+        c.check(view.pdfPageCacheEvictionIndex() == 1,
+                "recently viewed earlier insertion outlives unused newer prefetch");
+        view.m_pdfCacheCapacity = 3;
+        c.check(!view.makePdfPageCacheRoom(256, true, false) && view.m_pdfCache.size() == 3,
+                "prefetch cannot evict current and adjacent return content");
+        c.check(!view.makePdfPageCacheRoom(DocumentViewport::kPdfPageBudgetBytes + 1, true, true)
+                && view.m_pdfCache.size() == 3,
+                "over-budget admission leaves existing cache untouched");
+
+        view.setZoomLevel(4.0);
+        view.setPanOffset(view.pagePosition(1) + QPointF(0, 50));
+        view.m_pdfPreloadTimer->stop();
+        const QPointF origin = view.pagePosition(1);
+        const QRectF visible = view.visibleRect().translated(-origin)
+            .intersected(QRectF(QPointF(), document->page(1)->size));
+        const qreal half = visible.height() / 2;
+        for (int i = 0; i < 2; ++i) {
+            PdfTileEntry entry;
+            entry.sourceId = source; entry.pageIndex = 1; entry.dpi = view.pdfTileDpi();
+            entry.regionUnits = QRectF(visible.x(), visible.y() + half * i, visible.width(), half);
+            entry.pixmap = marker;
+            view.m_pdfTileCache.append(entry);
+        }
+        c.check(!visible.isEmpty() && view.missingPdfRegions(document->page(1), visible).isEmpty(),
+                "two partial regions jointly satisfy the visible request");
+        c.check(view.protectedPdfTiles(false).size() == 2,
+                "eviction preserves both contributors to visible coverage");
+        view.doAsyncPdfTilePreload();
+        c.check(view.m_activePdfWatchers.isEmpty(), "combined cache coverage does not trigger another render");
+        view.m_pdfTileCacheCapacity = 2;
+        c.check(!view.makePdfTileCacheRoom(256, true, true) && view.m_pdfTileCache.size() == 2,
+                "read-ahead declines when all region slots serve visible content");
+        PdfTileEntry replacement = view.m_pdfTileCache.first();
+        replacement.regionUnits = visible;
+        view.m_pdfTileCacheCapacity = 1;
+        view.insertPdfTile(replacement);
+        c.check(view.m_pdfTileCache.size() == 1
+                && view.missingPdfRegions(document->page(1), visible).isEmpty(),
+                "a complete visible result can atomically replace partial contributors");
+        view.setDocument(nullptr);
     }
 
     static void regionReuse(const QString& path, Checks& c) {
@@ -750,11 +956,16 @@ public:
         livePan(pdfPath, c, false);
         livePan(pdfPath, c, true);
         panPixelAlignment(pdfPath, c);
+        panBeforeTimer(pdfPath, c);
         textClipPreservation(c);
         latestDemand(pdfPath, c, false);
         latestDemand(pdfPath, c, true);
         cacheRetention(pdfPath, c, false);
         cacheRetention(pdfPath, c, true);
+        readAhead(pdfPath, c, false);
+        readAhead(pdfPath, c, true);
+        prefetchCancellation(pdfPath, c);
+        readAheadRetention(pdfPath, c);
         regionReuse(pdfPath, c);
         const QString geometryPath = temporary.filePath("geometry.pdf");
         const bool geometryWritten = writeGeometryPdf(geometryPath);

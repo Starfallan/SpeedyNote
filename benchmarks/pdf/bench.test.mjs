@@ -156,9 +156,11 @@ test('CLI generates corpus, preserves real input, refuses overwrite, records fai
     child = spawnSync(process.execPath, panArgs, { encoding: 'utf8', timeout: 30000 });
     assert.equal(child.status, 0, child.stderr);
     const pan = JSON.parse(fs.readFileSync(panSuite));
-    assert.equal(pan.cases.length, manifest.documents.length * 3);
+    assert.equal(pan.cases.length, manifest.documents.length * 5);
     assert.ok(pan.cases.some(c => c.id === 'real-hand-read' && c.scenario === 'hand-read'));
     assert.ok(pan.cases.some(c => c.id === 'real-hand-scroll' && c.scenario === 'hand-scroll'));
+    assert.ok(pan.cases.some(c => c.id === 'real-hand-review' && c.scenario === 'hand-review'));
+    assert.ok(pan.cases.some(c => c.id === 'real-hand-review-scroll' && c.scenario === 'hand-review-scroll'));
     for (const doc of pan.documents)
       assert.equal(hash(fs.readFileSync(path.resolve(path.dirname(panSuite), doc.path))), doc.sha256);
     assert.notEqual(spawnSync(process.execPath, panArgs, { encoding: 'utf8' }).status, 0);

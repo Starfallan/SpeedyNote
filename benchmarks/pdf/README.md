@@ -153,28 +153,31 @@ node benchmarks/pdf/bench.mjs run --exe ./speedynote.exe --suite out/pdf-benchma
 
 ## 比较候选改动
 
-第四步处理持续按住手指或手形拖动：加载位置随手势移动，合并更新截图的新露出区域和新完成内容，仍保留即时截图平移。没有提高 PDF 并发、缓存预算或降低最终 DPI。复杂冷页仍可能暂时空白；本步没有新增低清预览。普通拖动和快速翻动应分别衡量。
+当前候选在 Step4 持续按住加载的基础上，普通缩放提前准备一页，高倍提前准备一屏，并按实际使用记录保留回看内容。新露出条带立即合成，避免等 33 ms 内容刷新才显示纸色和缓存文字。预取没有增加 worker 或缓存条目数量，仍可能增加 CPU 和驻留图像；复杂冷页与快速跳页仍可能等待。
 
-手势截图覆盖探针已更新，**不能直接用旧 step3 报告做正式比较**。Actions 的 `pdf_benchmark=true` 加 `pdf_pan_reference=true` 会在同一次构建中提供 `speedynote.exe` 候选和 `speedynote-step3.exe` 对照，使用相同新版探针及 DLL。`step3-reference-build.json` 记录对照来源；对照为 `3705003` 应用源码，只有测量代码采用新版。对照编译失败时保留候选包并生成 `step3-reference-error.txt`，不执行 PDF 功能测试。该构建选项仅适用于本步；脚本发现后续应用变化超出恢复范围会拒绝生成错误的对照。
+探针新增准确呈现位移及往返阅读轨迹，**不能直接用旧 step4 报告做正式比较**。Actions 的 `pdf_benchmark=true` 加 `pdf_pan_reference=true` 会在同一次构建中提供 `speedynote.exe` 候选和 `speedynote-step4.exe` 对照，使用相同新版探针及 DLL。`step4-reference-build.json` 记录对照来源；对照为 `e6725d9` 应用源码，只有测量代码采用新版。对照编译失败时保留候选包并生成 `step4-reference-error.txt`，不执行 PDF 功能测试。脚本发现应用变化超出恢复范围会拒绝生成错误的对照。旧包中的 `speedynote-step3.exe` 仅适用于前一阶段比较。
 
 从便携包根目录执行，沿用原 suite 即可对原有十个场景交替 A/B：
 
 ```powershell
 ./benchmarks/pdf/check-render-lifecycle.ps1 -BuildDirectory .
-node benchmarks/pdf/bench.mjs run --exe ./speedynote-step3.exe --against ./speedynote.exe --suite out/pdf-benchmark/corpus-real/suite.json --out out/pdf-benchmark/step4-paired --repeat 5
-node benchmarks/pdf/bench.mjs compare --baseline out/pdf-benchmark/step4-paired --candidate out/pdf-benchmark/step4-paired --out out/pdf-benchmark/step4-comparison.json
+node benchmarks/pdf/bench.mjs run --exe ./speedynote-step4.exe --against ./speedynote.exe --suite out/pdf-benchmark/corpus-real/suite.json --out out/pdf-benchmark/step5-paired --repeat 5
+node benchmarks/pdf/bench.mjs compare --baseline out/pdf-benchmark/step5-paired --candidate out/pdf-benchmark/step5-paired --out out/pdf-benchmark/step5-comparison.json
 ```
 
 针对真实触摸路径，无需重新生成 PDF；从原 suite 派生手势场景：
 
 ```powershell
-node benchmarks/pdf/pan-suite.mjs out/pdf-benchmark/corpus-real/suite.json out/pdf-benchmark/pan-suite.json
-node benchmarks/pdf/bench.mjs run --exe ./speedynote-step3.exe --against ./speedynote.exe --suite out/pdf-benchmark/pan-suite.json --out out/pdf-benchmark/step4-hand-read --case real-hand-read --repeat 5
+node benchmarks/pdf/pan-suite.mjs out/pdf-benchmark/corpus-real/suite.json out/pdf-benchmark/step5-pan-suite.json
+node benchmarks/pdf/bench.mjs run --exe ./speedynote-step4.exe --against ./speedynote.exe --suite out/pdf-benchmark/step5-pan-suite.json --out out/pdf-benchmark/step5-hand-review --case real-hand-review --repeat 5
+node benchmarks/pdf/bench.mjs run --exe ./speedynote-step4.exe --against ./speedynote.exe --suite out/pdf-benchmark/step5-pan-suite.json --out out/pdf-benchmark/step5-hand-review-scroll --case real-hand-review-scroll --repeat 5
 ```
 
 `real-hand-read` 为 400% 缩放下用六秒移动两个视口高度并返回；`real-hand-scroll` 使用普通缩放的相同阅读速度，覆盖跨页；`real-hand-fast` 沿用原 `hand` 的三秒移动本页可移动高度 85% 并返回。三者全程使用 begin/update/endPanGesture。输出目录必须不同；供电、窗口、DPR 和后台负载尽量固定。首次可用 `--repeat 1` 检查，正式比较再交替重复。手势场景以外的十个场景也需要复测，避免只观察空白改善而遗漏 CPU、内存或事件循环长尾变化。
 
-第四步手动功能检查覆盖：按住期间整页和区域完成后进入截图、无新增输入时显示、笔迹与图片层次、主题/隐藏/文档切换、DPR 1/1.25/1.5/2 的往返偏移及透明文本重复绘制。合成发生在 paint 计时内，不能用低 paint 数字隐藏 timer 中的绘制成本；它仍不是物理笔到屏幕延迟测试。
+`real-hand-review` 为高倍、`real-hand-review-scroll` 为普通缩放，均在 12 秒内多次下滑和回看，最大前进两屏后返回原位。重点比较 return 阶段空白、CPU 总时间、RSS 峰值、paint 和事件循环长尾，不能只看单向滚动。候选已有预取，首屏完成后的额外准备时间也计入总工作量。
+
+手动功能检查增加定时刷新前的浅色/深色纸张、页缝、缓存内容、预取范围、回看复用及满额拒绝。原有按住完成显示、笔迹/对象层次、主题/隐藏/文档切换、分数 DPR 和透明文本检查保留。合成发生在 paint 计时内，它仍不是物理笔到屏幕延迟测试。
 
 `bf44efb` x86_64 包已在开发机手动执行 371 项功能检查并全部通过；ARM64 运行期、Surface 的等待/CPU/内存/笔输入仍需实测。早期 `822ff29` / `8b62de1` 的手动报告有失败，使用 `bf44efb` 或更新版本执行本节验证。
 

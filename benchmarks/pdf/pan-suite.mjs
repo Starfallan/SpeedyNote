@@ -10,7 +10,8 @@ const cases = [];
 for (const document of suite.documents) {
   document.path = path.relative(path.dirname(target), path.resolve(path.dirname(source), document.path));
   // Same input file and hashes; only gesture type and trajectory change.
-  for (const [suffix, scenario] of [['fast', 'hand'], ['read', 'hand-read'], ['scroll', 'hand-scroll']])
+  for (const [suffix, scenario] of [['fast', 'hand'], ['read', 'hand-read'], ['scroll', 'hand-scroll'],
+    ['review', 'hand-review'], ['review-scroll', 'hand-review-scroll']])
     cases.push({ id: `${document.id}-hand-${suffix}`, document: document.id, scenario, dark: false });
 }
 suite.cases = cases;

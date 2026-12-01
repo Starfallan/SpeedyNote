@@ -51,6 +51,8 @@ public:
     // regions are repainted with the normal layer stack. Hooks bracket draws.
     virtual void panFrameBegin(const QPoint& shift, const QRegion& dirty, qreal dpr) = 0;
     virtual void panFrameEnd() = 0;
+    // Optional on older reference builds: records the exact presented offset.
+    virtual void panFramePresent(const QPoint&, qreal) {}
 };
 }
 #endif

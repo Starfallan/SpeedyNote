@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       pdf_pan_reference:
-        description: Also package Step3 with the current probe for manual pan A/B (requires pdf_benchmark)
+        description: Also package Step4 with the current probe for manual pan A/B (requires pdf_benchmark)
         type: boolean
         default: false
 
@@ -242,8 +242,8 @@ jobs:
               try {
                 & ../benchmarks/pdf/build-pan-reference.ps1 -BuildDirectory .
               } catch {
-                Write-Warning "Optional Step3 reference failed; retaining candidate package: $_"
-                $_ | Out-String | Set-Content -LiteralPath 'step3-reference-error.txt' -Encoding utf8
+                Write-Warning "Optional Step4 reference failed; retaining candidate package: $_"
+                $_ | Out-String | Set-Content -LiteralPath 'step4-reference-error.txt' -Encoding utf8
               }
               if ((Get-FileHash -LiteralPath 'speedynote.exe' -Algorithm SHA256).Hash -ne $candidateBeforeReference) {
                 throw 'Candidate executable was not restored after reference build.'
@@ -563,8 +563,8 @@ jobs:
               try {
                 & ../benchmarks/pdf/build-pan-reference.ps1 -BuildDirectory .
               } catch {
-                Write-Warning "Optional Step3 reference failed; retaining candidate package: $_"
-                $_ | Out-String | Set-Content -LiteralPath 'step3-reference-error.txt' -Encoding utf8
+                Write-Warning "Optional Step4 reference failed; retaining candidate package: $_"
+                $_ | Out-String | Set-Content -LiteralPath 'step4-reference-error.txt' -Encoding utf8
               }
               if ((Get-FileHash -LiteralPath 'speedynote.exe' -Algorithm SHA256).Hash -ne $candidateBeforeReference) {
                 throw 'Candidate executable was not restored after reference build.'

@@ -114,6 +114,79 @@ static void initEraserJni()
 static constexpr qreal PDF_TO_PAGE_SCALE = 96.0 / 72.0;  // PDF coords → Page coords
 static constexpr qreal PAGE_TO_PDF_SCALE = 72.0 / 96.0;  // Page coords → PDF coords
 
+// Cache bookkeeping is bounded by the small retained set. Estimate Qt raster
+// storage only; provider allocations and conversion peaks are separate.
+static qint64 pdfPixmapBytes(const QPixmap& pixmap)
+{
+    return qint64(pixmap.width()) * pixmap.height() * 4;
+}
+
+template<class Entry>
+static int pdfCacheOldest(const QVector<Entry>& cache, const QSet<int>& protectedEntries)
+{
+    int oldest = -1;
+    for (int i = 0; i < cache.size(); ++i)
+        if (!protectedEntries.contains(i)
+            && (oldest < 0 || cache[i].lastUse < cache[oldest].lastUse)) oldest = i;
+    return oldest;
+}
+
+template<class Entry>
+static bool pdfCacheRoom(QVector<Entry>& cache, const QSet<int>& protectedEntries,
+                         int capacity, qint64 budget, qint64 incoming, bool commit)
+{
+    if (incoming > budget || capacity < 1) return false;
+    qint64 bytes = incoming;
+    for (const auto& entry : cache) bytes += pdfPixmapBytes(entry.pixmap);
+    int count = int(cache.size()) + 1;
+    QSet<int> removed;
+    QSet<int> excluded = protectedEntries;
+    while (count > capacity || bytes > budget) {
+        const int index = pdfCacheOldest(cache, excluded);
+        if (index < 0) return false; // Do not evict anything on a failed admission.
+        excluded.insert(index);
+        removed.insert(index);
+        bytes -= pdfPixmapBytes(cache[index].pixmap);
+        --count;
+    }
+    if (commit)
+        for (int i = int(cache.size()) - 1; i >= 0; --i)
+            if (removed.contains(i)) cache.removeAt(i);
+    return true;
+}
+
+// Exact page-space subtraction: integer rounding can mark a thin missing band
+// covered at high zoom. At most eight cached rectangles participate.
+static QVector<QRectF> subtractPdfRect(const QVector<QRectF>& regions, const QRectF& cover)
+{
+    QVector<QRectF> result;
+    for (const QRectF& part : regions) {
+        const QRectF overlap = part.intersected(cover);
+        if (overlap.isEmpty()) { result.append(part); continue; }
+        const QRectF bands[] = {
+            QRectF(part.left(), part.top(), part.width(), overlap.top() - part.top()),
+            QRectF(part.left(), overlap.bottom(), part.width(), part.bottom() - overlap.bottom()),
+            QRectF(part.left(), overlap.top(), overlap.left() - part.left(), overlap.height()),
+            QRectF(overlap.right(), overlap.top(), part.right() - overlap.right(), overlap.height())
+        };
+        for (const auto& band : bands) if (!band.isEmpty()) result.append(band);
+    }
+    return result;
+}
+
+static QVector<QRectF> uncoveredPdfRegion(const QVector<PdfTileEntry>& tiles, const QRectF& region)
+{
+    if (region.isEmpty()) return {};
+    // The common case needs no region arithmetic, including during pen paints.
+    for (const auto& tile : tiles) if (tile.regionUnits.contains(region)) return {};
+    QVector<QRectF> missing{region};
+    for (const auto& tile : tiles) {
+        missing = subtractPdfRect(missing, tile.regionUnits);
+        if (missing.isEmpty()) break;
+    }
+    return missing;
+}
+
 /**
  * @brief Whether an object is an annotation: a link that marks text.
  *
@@ -475,6 +548,8 @@ void DocumentViewport::setDocument(Document* doc)
     if (m_document == doc) {
         return;
     }
+    m_pdfReadDirection = QPoint(0, 1);
+    m_pdfDirectionTravel = QPointF();
 
     closeTextBoxFormatPopups(true);
     closeLinkObjectBarPopups(true);
@@ -1540,8 +1615,10 @@ void DocumentViewport::setPanOffset(QPointF offset, bool steppedScroll)
         m_focusRebuildTimer->start(150);
     }
 
+    const QPointF previousPan = m_panOffset;
     m_panOffset = offset;
     clampPanOffset();
+    notePdfPan(m_panOffset - previousPan);
     
     updateCurrentPageIndex();
     
@@ -1560,7 +1637,7 @@ void DocumentViewport::setPanOffset(QPointF offset, bool steppedScroll)
 void DocumentViewport::onScrollActivity(bool steppedScroll)
 {
     // Preserve Qt5 discrete-scroll bookkeeping. PDF painting is asynchronous
-    // on both Qt versions; this flag now controls neighbour prefetch only.
+    // on both Qt versions; read-ahead no longer waits for this flag to clear.
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     Q_UNUSED(steppedScroll);
     m_scrollActive = true;
@@ -3179,6 +3256,11 @@ QRectF DocumentViewport::visibleRect() const
 
 QVector<int> DocumentViewport::visiblePages() const
 {
+    return pagesInRect(visibleRect());
+}
+
+QVector<int> DocumentViewport::pagesInRect(const QRectF& viewRect) const
+{
     QVector<int> result;
     
     if (!m_document || m_document->pageCount() == 0) {
@@ -3194,7 +3276,6 @@ QVector<int> DocumentViewport::visiblePages() const
     // Ensure cache is valid for O(1) page position lookup
     ensurePageLayoutCache();
     
-    QRectF viewRect = visibleRect();
     int pageCount = m_document->pageCount();
     
     // For single column: use binary search to find visible range (O(log n))
@@ -3327,7 +3408,8 @@ void DocumentViewport::paintEvent(QPaintEvent* event)
     
     // Refresh before opening the widget painter. This work remains inside the
     // paint sampler and is shared with the benchmark's measured paint time.
-    if (m_gesture.panFrameRefreshDue) refreshPanFrame();
+    if (m_gesture.activeType == ViewportGestureState::Pan)
+        refreshPanFrame(m_gesture.panFrameRefreshDue);
     QPainter painter(this);
     // Note: Antialiasing is deferred until after gesture fast paths.
     // Gesture paths only blit cached pixmaps and don't need it.
@@ -3386,17 +3468,28 @@ void DocumentViewport::paintEvent(QPaintEvent* event)
             // Pan delta in document coords → convert to viewport pixels
             QPointF panDeltaDoc = m_gesture.targetPan - m_gesture.startPan;
             QPointF panDeltaPixels = panDeltaDoc * m_gesture.startZoom * -1.0;  // Negate: pan offset increase = viewport moves opposite
+
+            // The paged snapshot was updated to this physical-pixel pose before
+            // opening the widget painter. Do not expose a fractional grey seam.
+            if (m_document && !m_document->isEdgeless()) {
+                const QPointF total = (m_gesture.panFrameOrigin - m_gesture.targetPan)
+                    * (m_gesture.startZoom * dpr);
+                panDeltaPixels = QPointF(QPoint(qRound(total.x()), qRound(total.y()))
+                    - m_gesture.panFramePixelOffset) / dpr;
+            }
             
-            // Note: no need to snap panDeltaPixels to whole device pixels. With
-            // SmoothPixmapTransform off, QRasterPaintEngine already quantises a
-            // pure-translate drawPixmap to the device pixel grid - verified by
-            // byte-comparing renders at fractional and integral offsets, which
-            // come out identical at both DPR 1 and DPR 2.
+            // Edgeless gestures still use the original translated snapshot;
+            // paged gestures share the integer displacement used by scroll().
             
             // Clear only what the shifted frame won't cover.
             fillBackgroundAround(painter, QRectF(panDeltaPixels, logicalSize));
             
             painter.drawPixmap(panDeltaPixels, m_gesture.cachedFrame);
+#ifdef SPEEDYNOTE_PDF_BENCHMARK
+            if (m_pdfBenchmarkSink)
+                m_pdfBenchmarkSink->panFramePresent(QPoint(qRound(panDeltaPixels.x() * dpr),
+                                                          qRound(panDeltaPixels.y() * dpr)), dpr);
+#endif
         } else {
             // Defensive: ViewportGestureState::ZoomAndPan is declared but never
             // assigned. If that changes, clear rather than present a stale
@@ -5313,11 +5406,11 @@ void DocumentViewport::updatePanGesture(QPointF panDelta)
     m_gesture.targetPan += panDelta;
 
     if (m_document && !m_document->isEdgeless()) {
+        notePdfPan(panDelta);
         m_panOffset = m_gesture.targetPan;
         m_failedPdfRequests.clear();
         discardOffscreenPdfRequest();
         preloadPdfCache();
-        schedulePanFrameRefresh();
     }
     
     // Note: We don't clamp targetPan here - let endPanGesture handle clamping
@@ -5349,9 +5442,9 @@ void DocumentViewport::schedulePanFrameRefresh(bool contentChanged)
         m_panFrameTimer->start();
 }
 
-void DocumentViewport::refreshPanFrame()
+void DocumentViewport::refreshPanFrame(bool includeContent)
 {
-    m_gesture.panFrameRefreshDue = false;
+    if (includeContent) m_gesture.panFrameRefreshDue = false;
     if (m_gesture.activeType != ViewportGestureState::Pan
         || m_gesture.cachedFrame.isNull() || !m_document || m_document->isEdgeless()) return;
 
@@ -5366,8 +5459,8 @@ void DocumentViewport::refreshPanFrame()
     // scroll operates on physical pixels, and must precede the QPainter.
     if (!shift.isNull())
         m_gesture.cachedFrame.scroll(shift.x(), shift.y(), frameRect, &exposed);
-    if (m_gesture.panFrameDirty) exposed = QRegion(frameRect);
-    m_gesture.panFrameDirty = false;
+    if (includeContent && m_gesture.panFrameDirty) exposed = QRegion(frameRect);
+    if (includeContent) m_gesture.panFrameDirty = false;
     if (exposed.isEmpty()) return;
 
     m_gesture.panFramePixelOffset = pixelOffset;
@@ -5659,7 +5752,8 @@ bool DocumentViewport::event(QEvent* event)
 
 // ===== PDF Cache Helpers (Task 1.3.6) =====
 
-QPixmap DocumentViewport::lookupCachedPdfPage(const QString& sourceId, int pageIndex, qreal dpi) const
+QPixmap DocumentViewport::lookupCachedPdfPage(const QString& sourceId, int pageIndex, qreal dpi,
+                                             bool presented) const
 {
     if (!m_document) {
         return QPixmap();
@@ -5670,6 +5764,7 @@ QPixmap DocumentViewport::lookupCachedPdfPage(const QString& sourceId, int pageI
     QMutexLocker locker(&m_pdfCacheMutex);
     for (const PdfCacheEntry& entry : m_pdfCache) {
         if (entry.matches(sourceId, pageIndex, dpi)) {
+            if (presented) entry.lastUse = ++m_pdfCacheUseClock;
             return entry.pixmap;  // Cache hit
         }
     }
@@ -5678,7 +5773,7 @@ QPixmap DocumentViewport::lookupCachedPdfPage(const QString& sourceId, int pageI
 
 QPixmap DocumentViewport::getCachedPdfPage(const QString& sourceId, int pageIndex, qreal dpi)
 {
-    const QPixmap cached = lookupCachedPdfPage(sourceId, pageIndex, dpi);
+    const QPixmap cached = lookupCachedPdfPage(sourceId, pageIndex, dpi, true);
     if (cached.isNull()) preloadPdfCache();
     return cached;
 }
@@ -5713,9 +5808,11 @@ void DocumentViewport::withdrawPdfRenderDemand()
     wakePdfRenderWaiters();
 }
 
-bool DocumentViewport::acquirePdfRenderSlot(double pixels, int pageIndex, const QRectF& region)
+bool DocumentViewport::acquirePdfRenderSlot(double pixels, int pageIndex, const QRectF& region,
+                                           bool speculative)
 {
     if (!m_activePdfWatchers.isEmpty()) return false;
+    if (speculative && !canPrefetchPdf()) return false;
     if (!s_pdfRenderWaiters.contains(QPointer<DocumentViewport>(this)))
         s_pdfRenderWaiters.append(QPointer<DocumentViewport>(this));
     if (s_pdfActiveRenders >= pdfRenderConcurrency()
@@ -5741,6 +5838,7 @@ bool DocumentViewport::acquirePdfRenderSlot(double pixels, int pageIndex, const 
     s_pdfReservedPixels += m_pdfReservedPixels;
     m_pdfRenderPageIndex = pageIndex;
     m_pdfRenderRegion = region;
+    m_pdfRenderSpeculative = speculative;
     m_pdfRenderObsolete = std::make_shared<std::atomic<bool>>(false);
     wakePdfRenderWaiters();
     return true;
@@ -5756,6 +5854,7 @@ void DocumentViewport::releasePdfRenderSlot()
     m_pdfReservedPixels = 0;
     m_pdfRenderPageIndex = -1;
     m_pdfRenderRegion = QRectF();
+    m_pdfRenderSpeculative = false;
     m_pdfRenderObsolete.reset();
     wakePdfRenderWaiters();
 }
@@ -5773,7 +5872,12 @@ void DocumentViewport::discardOffscreenPdfRequest()
         : m_pdfRenderRegion.translated(pageBounds.topLeft());
     // A partially useful region may finish. A queued request that no longer
     // intersects the view can skip provider opening and rasterisation.
-    if (!requested.intersects(visibleRect())) m_pdfRenderObsolete->store(true);
+    bool useful = requested.intersects(visibleRect());
+    if (m_pdfRenderSpeculative && canPrefetchPdf()) {
+        useful |= usesTiledPdfRender() ? requested.intersects(pdfPrefetchRect())
+                                      : pdfPageCandidates().contains(m_pdfRenderPageIndex);
+    }
+    if (!useful) m_pdfRenderObsolete->store(true);
 }
 
 QRegion DocumentViewport::pdfRepaintRegion(const QString& sourceId, int pageIndex,
@@ -5812,16 +5916,54 @@ void DocumentViewport::preloadPdfCache()
     if (m_pdfPreloadTimer && !m_pdfPreloadTimer->isActive()) m_pdfPreloadTimer->start(0);
 }
 
-int DocumentViewport::pdfPageCacheEvictionIndex() const
+void DocumentViewport::notePdfPan(const QPointF& delta)
+{
+    // Ignore finger jitter. Direction changes affect future work, never clear
+    // already rendered content. Screen units keep this stable across zooms.
+    m_pdfDirectionTravel += delta * m_zoomLevel;
+    if (qMax(qAbs(m_pdfDirectionTravel.x()), qAbs(m_pdfDirectionTravel.y())) < 32) return;
+    m_pdfReadDirection = qAbs(m_pdfDirectionTravel.y()) >= qAbs(m_pdfDirectionTravel.x())
+        ? QPoint(0, m_pdfDirectionTravel.y() < 0 ? -1 : 1)
+        : QPoint(m_pdfDirectionTravel.x() < 0 ? -1 : 1, 0);
+    m_pdfDirectionTravel = QPointF();
+}
+
+bool DocumentViewport::canPrefetchPdf() const
+{
+    return m_pdfPrefetchEnabled && !m_pointerActive && !m_isDrawing
+        && m_document && !m_document->isEdgeless();
+}
+
+QVector<int> DocumentViewport::pdfPageCandidates() const
+{
+    QVector<int> candidates = visiblePages();
+    if (!canPrefetchPdf() || candidates.isEmpty()) return candidates;
+    // One adjacent notebook page, including in a two-column layout. Keep the
+    // opposite page if it is cached, but do not render both directions afresh.
+    const bool backwards = m_pdfReadDirection.y() < 0 || m_pdfReadDirection.x() < 0;
+    const int next = backwards ? candidates.first() - 1 : candidates.last() + 1;
+    if (next >= 0 && next < m_document->pageCount()) candidates.append(next);
+    return candidates;
+}
+
+QRectF DocumentViewport::pdfPrefetchRect() const
+{
+    const QRectF view = visibleRect();
+    return view.translated(m_pdfReadDirection.x() * view.width(),
+                           m_pdfReadDirection.y() * view.height());
+}
+
+QSet<int> DocumentViewport::protectedPdfPages(bool speculative) const
 {
     QSet<int> needed;
     const QVector<int> visible = visiblePages();
     if (m_document && !visible.isEmpty()) {
-        const int buffer = m_scrollActive ? 0 : (m_layoutMode == LayoutMode::TwoColumn ? 2 : 1);
+        const int buffer = speculative ? 1 : 0;
         const int first = qMax(0, visible.first() - buffer);
         const int last = qMin(m_document->pageCount() - 1, visible.last() + buffer);
         const qreal dpi = effectivePdfDpi();
         for (int pageIndex = first; pageIndex <= last; ++pageIndex) {
+            if (!m_document->isPageLoaded(pageIndex)) continue;
             const Page* page = m_document->page(pageIndex);
             if (!page || page->backgroundType != Page::BackgroundType::PDF) continue;
             for (int i = 0; i < m_pdfCache.size(); ++i) {
@@ -5832,35 +5974,124 @@ int DocumentViewport::pdfPageCacheEvictionIndex() const
             }
         }
     }
-    for (int i = 0; i < m_pdfCache.size(); ++i)
-        if (!needed.contains(i)) return i;
-    return -1;
+    return needed;
+}
+
+QSet<int> DocumentViewport::protectedPdfTiles(bool speculative) const
+{
+    QSet<int> needed;
+    const qreal dpi = pdfTileDpi();
+    QVector<int> order;
+    for (int i = 0; i < m_pdfTileCache.size(); ++i) order.append(i);
+    std::sort(order.begin(), order.end(), [this](int a, int b) {
+        const quint64 left = m_pdfTileCache[a].lastUse, right = m_pdfTileCache[b].lastUse;
+        return left == right ? a > b : left > right;
+    });
+    if (m_document) {
+        const QRectF view = visibleRect();
+        const QRectF near = speculative
+            ? view.adjusted(-view.width(), -view.height(), view.width(), view.height()) : view;
+        for (int pageIndex : pagesInRect(near)) {
+            if (!m_document->isPageLoaded(pageIndex)) continue;
+            const Page* page = m_document->page(pageIndex);
+            if (!page || page->backgroundType != Page::BackgroundType::PDF) continue;
+            const QPointF origin = pagePosition(pageIndex);
+            const QRectF visible = view.translated(-origin)
+                .intersected(QRectF(QPointF(0, 0), page->size));
+            QVector<QRectF> remaining;
+            if (!visible.isEmpty()) remaining.append(visible);
+            for (int i : order) {
+                const PdfTileEntry& tile = m_pdfTileCache[i];
+                if (!tile.matches(page->pdfSourceId, page->pdfPageNumber, dpi)) continue;
+                bool contributes = false;
+                for (const auto& part : remaining) contributes |= part.intersects(tile.regionUnits);
+                if (contributes) {
+                    needed.insert(i); // Preserve coverage assembled from several regions.
+                    remaining = subtractPdfRect(remaining, tile.regionUnits);
+                }
+                if (speculative && ((tile.lastUse && tile.regionUnits.intersects(near.translated(-origin)))
+                    || tile.regionUnits.intersects(pdfPrefetchRect().translated(-origin))))
+                    needed.insert(i);
+            }
+        }
+    }
+    return needed;
+}
+
+int DocumentViewport::pdfPageCacheEvictionIndex() const
+{
+    return pdfCacheOldest(m_pdfCache, protectedPdfPages(false));
 }
 
 int DocumentViewport::pdfTileCacheEvictionIndex() const
 {
-    QSet<int> needed;
-    const qreal dpi = pdfTileDpi();
-    if (m_document) {
-        for (int pageIndex : visiblePages()) {
-            const Page* page = m_document->page(pageIndex);
-            if (!page || page->backgroundType != Page::BackgroundType::PDF) continue;
-            const QRectF visible = visibleRect().translated(-pagePosition(pageIndex))
-                .intersected(QRectF(QPointF(0, 0), page->size));
-            if (visible.isEmpty()) continue;
-            for (int i = 0; i < m_pdfTileCache.size(); ++i) {
-                const PdfTileEntry& tile = m_pdfTileCache[i];
-                if (tile.matches(page->pdfSourceId, page->pdfPageNumber, dpi)
-                    && tile.regionUnits.contains(visible)) {
-                    needed.insert(i);
-                    break;
-                }
+    return pdfCacheOldest(m_pdfTileCache, protectedPdfTiles(false));
+}
+
+bool DocumentViewport::makePdfPageCacheRoom(qint64 bytes, bool speculative, bool commit)
+{
+    const QSet<int> protectedEntries = protectedPdfPages(speculative);
+    qint64 required = bytes;
+    for (int i : protectedEntries) required += pdfPixmapBytes(m_pdfCache[i].pixmap);
+    // Speculation has a byte ceiling. Visible demand retains the pre-existing
+    // per-render/count limits rather than leaving a second large page blank.
+    return pdfCacheRoom(m_pdfCache, protectedEntries, m_pdfCacheCapacity,
+                         speculative ? kPdfPageBudgetBytes : qMax(kPdfPageBudgetBytes, required), bytes, commit);
+}
+
+bool DocumentViewport::makePdfTileCacheRoom(qint64 bytes, bool speculative, bool commit,
+                                           const PdfTileEntry* replacement)
+{
+    QSet<int> protectedEntries = protectedPdfTiles(speculative);
+    // A full visible render may replace partial contributors atomically. Without
+    // this exception, a full cache of partial coverage could prevent progress.
+    if (!speculative && replacement && m_document) {
+        for (int i = 0; i < m_pdfTileCache.size(); ++i) {
+            const auto& old = m_pdfTileCache[i];
+            if (!protectedEntries.contains(i)
+                || !old.matches(replacement->sourceId, replacement->pageIndex, replacement->dpi)) continue;
+            bool replacesAllVisible = true;
+            for (int pageIndex : visiblePages()) {
+                if (!m_document->isPageLoaded(pageIndex)) continue;
+                const Page* page = m_document->page(pageIndex);
+                if (!page || page->backgroundType != Page::BackgroundType::PDF
+                    || page->pdfSourceId != old.sourceId || page->pdfPageNumber != old.pageIndex) continue;
+                const QRectF wanted = old.regionUnits.intersected(
+                    visibleRect().translated(-pagePosition(pageIndex)))
+                    .intersected(QRectF(QPointF(), page->size));
+                if (!wanted.isEmpty() && !replacement->regionUnits.contains(wanted)) replacesAllVisible = false;
             }
+            if (replacesAllVisible) protectedEntries.remove(i);
         }
     }
-    for (int i = 0; i < m_pdfTileCache.size(); ++i)
-        if (!needed.contains(i)) return i;
-    return -1;
+    qint64 required = bytes;
+    for (int i : protectedEntries) required += pdfPixmapBytes(m_pdfTileCache[i].pixmap);
+    return pdfCacheRoom(m_pdfTileCache, protectedEntries, m_pdfTileCacheCapacity,
+                         speculative ? qint64(kPdfTileBudgetBytes) : qMax(qint64(kPdfTileBudgetBytes), required),
+                         bytes, commit);
+}
+
+QVector<QRectF> DocumentViewport::missingPdfRegions(const Page* page, const QRectF& region) const
+{
+    if (!page || region.isEmpty()) return {};
+    return uncoveredPdfRegion(lookupCachedPdfTiles(page->pdfSourceId, page->pdfPageNumber, pdfTileDpi()), region);
+}
+
+bool DocumentViewport::pdfResultFillsVisibleGap(const QString& source, int pageNumber,
+                                               const QRectF& region) const
+{
+    if (!m_document) return false;
+    for (int index : visiblePages()) {
+        if (!m_document->isPageLoaded(index)) continue;
+        const Page* page = m_document->page(index);
+        if (!page || page->backgroundType != Page::BackgroundType::PDF
+            || page->pdfSourceId != source || page->pdfPageNumber != pageNumber) continue;
+        if (region.isEmpty()) return lookupCachedPdfPage(source, pageNumber, effectivePdfDpi()).isNull();
+        const QRectF wanted = visibleRect().translated(-pagePosition(index))
+            .intersected(QRectF(QPointF(), page->size)).intersected(region);
+        if (!missingPdfRegions(page, wanted).isEmpty()) return true;
+    }
+    return false;
 }
 
 void DocumentViewport::doAsyncPdfPreload()
@@ -5891,22 +6122,7 @@ void DocumentViewport::doAsyncPdfPreload()
         return;
     }
     
-    int first = visible.first();
-    int last = visible.last();
-    
-    // Pre-load buffer depends on layout mode:
-    // - Single column: ±1 page (above and below)
-    // - Two column: ±2 pages (1 row above + 1 row below = 4 pages)
-    int preloadBuffer = m_scrollActive ? 0 : (m_layoutMode == LayoutMode::TwoColumn ? 2 : 1);
-    
-    int preloadStart = qMax(0, first - preloadBuffer);
-    int preloadEnd = qMin(m_document->pageCount() - 1, last + preloadBuffer);
-
-    // Demand is rebuilt from the current viewport each time a slot is free.
-    // Current content always precedes speculative neighbours.
-    QVector<int> candidates = visible;
-    for (int i = preloadStart; i <= preloadEnd; ++i)
-        if (!visible.contains(i)) candidates.append(i);
+    const QVector<int> candidates = pdfPageCandidates();
     
     qreal dpi = effectivePdfDpi();
     
@@ -5945,6 +6161,10 @@ void DocumentViewport::doAsyncPdfPreload()
             // budget derived for the currently visible pages.
             if (!visible.contains(i) && estimatedWholePagePixels(page) > kPdfWholePageMaxPixels)
                 continue;
+            const QSizeF pointSize = pdfPageSizePt(page);
+            const qint64 bytes = qint64((std::ceil(pointSize.width() * dpi / 72.0) + 2)
+                * (std::ceil(pointSize.height() * dpi / 72.0) + 2) * 4);
+            if (!makePdfPageCacheRoom(bytes, !visible.contains(i), false)) continue;
             
             QString path = m_document->pdfPathForSource(sourceId);
             if (path.isEmpty()) {
@@ -5980,7 +6200,8 @@ void DocumentViewport::doAsyncPdfPreload()
         const QSizeF points = pdfPageSizePt(m_document->page(item.pageIndex));
         const double pixels = (std::ceil(points.width() * dpi / 72.0) + 2)
             * (std::ceil(points.height() * dpi / 72.0) + 2);
-        if (!acquirePdfRenderSlot(pixels, item.pageIndex)) return;
+        const bool speculative = !visible.contains(item.pageIndex);
+        if (!acquirePdfRenderSlot(pixels, item.pageIndex, QRectF(), speculative)) return;
         const auto obsolete = m_pdfRenderObsolete;
         const auto workerCache = s_pdfWorkers[m_pdfWorkerSlot].cache;
         const auto workerIdentity = m_pdfWorkerIdentity;
@@ -6049,9 +6270,10 @@ void DocumentViewport::doAsyncPdfPreload()
 
             // Completed off-screen content can serve a later return, but must
             // not displace current demand or pay for an unusable QPixmap.
+            const bool protectHistory = !pdfResultFillsVisibleGap(sourceId, pdfPageNum);
             {
                 QMutexLocker locker(&m_pdfCacheMutex);
-                if (m_pdfCache.size() >= m_pdfCacheCapacity && pdfPageCacheEvictionIndex() < 0) return;
+                if (!makePdfPageCacheRoom(qint64(pdfImage.sizeInBytes()), protectHistory, false)) return;
             }
 
             // SAFE: QPixmap::fromImage on main thread
@@ -6069,11 +6291,7 @@ void DocumentViewport::doAsyncPdfPreload()
             // Source PDF page numbers need not follow notebook order. Preserve
             // current demand so completion-driven loading cannot ping-pong
             // between two reordered pages while retaining unrelated entries.
-            if (m_pdfCache.size() >= m_pdfCacheCapacity) {
-                const int evictIndex = pdfPageCacheEvictionIndex();
-                if (evictIndex < 0) return;
-                m_pdfCache.removeAt(evictIndex);
-            }
+            if (!makePdfPageCacheRoom(pdfPixmapBytes(pixmap), protectHistory, true)) return;
             
             m_pdfCache.append(entry);
             m_cachedDpi = dpi;
@@ -6081,7 +6299,7 @@ void DocumentViewport::doAsyncPdfPreload()
 
             // Off-screen preloads do not alter the current frame. Qt coalesces
             // visible page regions from multiple callbacks into one update.
-            const QRegion dirty = pdfRepaintRegion(sourceId, pdfPageNum);
+            const QRegion dirty = protectHistory ? QRegion() : pdfRepaintRegion(sourceId, pdfPageNum);
             repaintPdfRegion(dirty);
         });
         
@@ -21757,12 +21975,18 @@ qreal DocumentViewport::pdfTileDpi() const
 PdfTileGeometry::TileRegion DocumentViewport::pdfTileRegionForPage(const Page* page,
                                                                   int pageIndex) const
 {
+    return pdfTileRegionForRect(page, pageIndex, visibleRect());
+}
+
+PdfTileGeometry::TileRegion DocumentViewport::pdfTileRegionForRect(const Page* page,
+    int pageIndex, const QRectF& documentRect) const
+{
     if (!page || !m_document) {
         return {};
     }
 
     const QPointF origin = pagePosition(pageIndex);
-    const QRectF vis = visibleRect().translated(-origin);
+    const QRectF vis = documentRect.translated(-origin);
 
     PdfTileGeometry::Params params;
     params.deviceScale = m_zoomLevel * devicePixelRatioF();
@@ -21800,12 +22024,13 @@ PdfTileGeometry::TileRegion DocumentViewport::pdfTileRegionForPage(const Page* p
 }
 
 QVector<PdfTileEntry> DocumentViewport::lookupCachedPdfTiles(const QString& sourceId, int pageIndex,
-                                                             qreal tileDpi) const
+                                                             qreal tileDpi, const QRectF& presented) const
 {
     QVector<PdfTileEntry> hits;
     QMutexLocker locker(&m_pdfTileCacheMutex);
     for (const PdfTileEntry& entry : m_pdfTileCache) {
         if (entry.matches(sourceId, pageIndex, tileDpi)) {
+            if (entry.regionUnits.intersects(presented)) entry.lastUse = ++m_pdfCacheUseClock;
             hits.append(entry);
         }
     }
@@ -21827,7 +22052,8 @@ void DocumentViewport::drawCachedPdfTiles(QPainter& painter, const Page* page, i
     }
 
     const QVector<PdfTileEntry> tiles =
-        lookupCachedPdfTiles(page->pdfSourceId, page->pdfPageNumber, tileDpi);
+        lookupCachedPdfTiles(page->pdfSourceId, page->pdfPageNumber, tileDpi,
+            visibleRect().translated(-pagePosition(pageIndex)).intersected(pageRect));
 
     for (const PdfTileEntry& tile : tiles) {
         if (!tile.regionUnits.intersects(pageRect)) {
@@ -21848,14 +22074,7 @@ void DocumentViewport::drawCachedPdfTiles(QPainter& painter, const Page* page, i
     // The request coalesces with other demand and never restarts a busy timer.
     const QRectF vis = visibleRect().translated(-pagePosition(pageIndex)).intersected(pageRect);
     if (!vis.isEmpty()) {
-        bool covered = false;
-        for (const PdfTileEntry& tile : tiles) {
-            if (tile.regionUnits.contains(vis)) {
-                covered = true;
-                break;
-            }
-        }
-        if (!covered) preloadPdfCache();
+        if (!uncoveredPdfRegion(tiles, vis).isEmpty()) preloadPdfCache();
     }
 }
 
@@ -21865,7 +22084,7 @@ bool DocumentViewport::isPdfTileInFlight(const QString& key) const
     return m_pdfTilesInFlight.contains(key);
 }
 
-void DocumentViewport::insertPdfTile(const PdfTileEntry& entry)
+void DocumentViewport::insertPdfTile(const PdfTileEntry& entry, bool speculative)
 {
     if (!entry.isValid()) {
         return;
@@ -21882,15 +22101,7 @@ void DocumentViewport::insertPdfTile(const PdfTileEntry& entry)
         }
     }
 
-    const int capacity = qMax(1, m_pdfTileCacheCapacity);
-
-    // Keep one tile covering each visible demand. Reordered / multi-source
-    // pages cannot be ranked by subtracting their source PDF page numbers.
-    while (m_pdfTileCache.size() >= capacity) {
-        const int evictIndex = pdfTileCacheEvictionIndex();
-        if (evictIndex < 0) return;
-        m_pdfTileCache.removeAt(evictIndex);
-    }
+    if (!makePdfTileCacheRoom(pdfPixmapBytes(entry.pixmap), speculative, true, &entry)) return;
 
     m_pdfTileCache.append(entry);
 }
@@ -21925,7 +22136,39 @@ void DocumentViewport::doAsyncPdfTilePreload()
         return;
     }
 
+    struct Demand { int pageIndex; QRectF bounds; bool speculative; };
+    QVector<Demand> demands;
+    bool visibleReady = true;
     for (int pageIdx : visible) {
+        demands.append({pageIdx, visibleRect(), false});
+        const Page* page = m_document->page(pageIdx);
+        if (page && page->backgroundType == Page::BackgroundType::PDF)
+            visibleReady &= missingPdfRegions(page, visibleRect().translated(-pagePosition(pageIdx))
+                .intersected(QRectF(QPointF(), page->size))).isEmpty();
+    }
+    if (visibleReady && canPrefetchPdf()) {
+        const QRectF forward = pdfPrefetchRect();
+        // Refill a screen only when less than half a screen remains prepared.
+        // Otherwise every pixel of motion would launch another narrow render.
+        const QRectF trigger = visibleRect().translated(
+            m_pdfReadDirection.x() * visibleRect().width() * .5,
+            m_pdfReadDirection.y() * visibleRect().height() * .5);
+        bool needsRefill = false;
+        for (int index : pagesInRect(trigger)) {
+            const Page* page = m_document->page(index);
+            if (page && page->backgroundType == Page::BackgroundType::PDF) {
+                const QRectF local = trigger.translated(-pagePosition(index))
+                    .intersected(QRectF(QPointF(), page->size));
+                needsRefill |= !missingPdfRegions(page, local).isEmpty();
+            }
+        }
+        if (needsRefill)
+            for (int pageIdx : pagesInRect(forward)) demands.append({pageIdx, forward, true});
+    }
+
+    for (const Demand& demand : demands) {
+        const int pageIdx = demand.pageIndex;
+        const bool speculative = demand.speculative;
         Page* page = m_document->page(pageIdx);
         if (!page || page->backgroundType != Page::BackgroundType::PDF) {
             continue;
@@ -21938,12 +22181,19 @@ void DocumentViewport::doAsyncPdfTilePreload()
         // sharp; the rendered region adds a margin around it.
         const QPointF origin = pagePosition(pageIdx);
         const QRectF pageRect(0, 0, page->size.width(), page->size.height());
-        const QRectF vis = visibleRect().translated(-origin).intersected(pageRect);
+        const QRectF vis = demand.bounds.translated(-origin).intersected(pageRect);
         if (vis.isEmpty()) {
             continue;
         }
 
-        const PdfTileGeometry::TileRegion region = pdfTileRegionForPage(page, pageIdx);
+        const QVector<QRectF> missing = missingPdfRegions(page, vis);
+        if (missing.isEmpty()) continue;
+        // Keep regions screen-sized. Rendering many tiny uncovered fragments
+        // can consume every slot with indispensable partial visible coverage.
+        // Union coverage above still avoids re-rendering a view covered by two
+        // existing regions; each new request remains within the old DPI bound.
+        const PdfTileGeometry::TileRegion region = pdfTileRegionForRect(
+            page, pageIdx, demand.bounds);
         if (!region.valid) {
             continue;
         }
@@ -21953,25 +22203,18 @@ void DocumentViewport::doAsyncPdfTilePreload()
             continue;
         }
 
-        // Already sharp? A tile rendered for an earlier pan still covers the
-        // viewport because of the margin, in which case there is nothing to do.
-        bool covered = false;
-        for (const PdfTileEntry& entry : lookupCachedPdfTiles(page->pdfSourceId, page->pdfPageNumber, tileDpi)) {
-            if (entry.regionUnits.contains(vis)) {
-                covered = true;
-                break;
-            }
-        }
-        if (covered) {
-            continue;
-        }
-
         {
             QMutexLocker locker(&m_pdfTileCacheMutex);
             // If a large viewport exhausts the cache budget, do not render
             // results that would evict other visible coverage and repeat forever.
-            if (m_pdfTileCache.size() >= qMax(1, m_pdfTileCacheCapacity)
-                && pdfTileCacheEvictionIndex() < 0) continue;
+            const qint64 bytes = qint64((std::ceil(region.wPt * tileDpi / 72.0) + 2)
+                * (std::ceil(region.hPt * tileDpi / 72.0) + 2) * 4);
+            PdfTileEntry candidate;
+            candidate.sourceId = page->pdfSourceId;
+            candidate.pageIndex = page->pdfPageNumber;
+            candidate.dpi = tileDpi;
+            candidate.regionUnits = QRectF(region.xUnits, region.yUnits, region.wUnits, region.hUnits);
+            if (!makePdfTileCacheRoom(bytes, speculative, false, &candidate)) continue;
         }
 
         const QString sourceId = page->pdfSourceId;
@@ -22001,7 +22244,7 @@ void DocumentViewport::doAsyncPdfTilePreload()
         const QRectF regionUnits(region.xUnits, region.yUnits, region.wUnits, region.hUnits);
         const double pixels = (std::ceil(region.wPt * tileDpi / 72.0) + 2)
             * (std::ceil(region.hPt * tileDpi / 72.0) + 2);
-        if (!acquirePdfRenderSlot(pixels, pageIdx, regionUnits)) return;
+        if (!acquirePdfRenderSlot(pixels, pageIdx, regionUnits, speculative)) return;
         const auto obsolete = m_pdfRenderObsolete;
         const auto workerCache = s_pdfWorkers[m_pdfWorkerSlot].cache;
         const auto workerIdentity = m_pdfWorkerIdentity;
@@ -22051,22 +22294,22 @@ void DocumentViewport::doAsyncPdfTilePreload()
                 if (cached.regionUnits.contains(regionUnits)) return;
             }
 
-            {
-                QMutexLocker locker(&m_pdfTileCacheMutex);
-                if (m_pdfTileCache.size() >= qMax(1, m_pdfTileCacheCapacity)
-                    && pdfTileCacheEvictionIndex() < 0) return;
-            }
-
             PdfTileEntry entry;
             entry.sourceId = sourceId;
             entry.pageIndex = pdfPageNum;
             entry.dpi = tileDpi;
             entry.regionPt = regionPt;
             entry.regionUnits = regionUnits;
-            entry.pixmap = QPixmap::fromImage(tileImage);
-            insertPdfTile(entry);
+            const bool protectHistory = !pdfResultFillsVisibleGap(sourceId, pdfPageNum, regionUnits);
+            {
+                QMutexLocker locker(&m_pdfTileCacheMutex);
+                if (!makePdfTileCacheRoom(qint64(tileImage.sizeInBytes()), protectHistory, false, &entry)) return;
+            }
 
-            const QRegion dirty = pdfRepaintRegion(sourceId, pdfPageNum, regionUnits);
+            entry.pixmap = QPixmap::fromImage(tileImage);
+            insertPdfTile(entry, protectHistory);
+
+            const QRegion dirty = protectHistory ? QRegion() : pdfRepaintRegion(sourceId, pdfPageNum, regionUnits);
             repaintPdfRegion(dirty);
         });
 

@@ -58,6 +58,8 @@ Status: implemented
 
 ## Related records
 
+- [一页与一屏预取](2026-12-01-pdf-read-ahead-and-return-cache.md)：保留本篇提交上限，替代滚动时禁止邻页预取的策略，并增加实际使用顺序与联合区域覆盖判断。
+
 - [按住平移实时内容](../bug-fix/2026-11-27-pdf-pan-live-content.md)：继续使用本篇任务上限，允许 Pan 当前需求，并更新合成截图；替代“手形仍待处理”的状态。
 
 检索活跃 PDF / benchmark 记录后的分类：

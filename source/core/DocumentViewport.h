@@ -285,6 +285,7 @@ struct PdfCacheEntry {
     int pageIndex = -1;     ///< Which page this is (-1 = invalid)
     qreal dpi = 0;          ///< DPI at which it was rendered
     QPixmap pixmap;         ///< The rendered PDF image
+    mutable quint64 lastUse = 0; ///< Actual presentation, not scheduler lookup
     
     bool isValid() const { return pageIndex >= 0 && !pixmap.isNull(); }
     bool matches(const QString& source, int page, qreal targetDpi) const {
@@ -317,6 +318,7 @@ struct PdfTileEntry {
     QRectF regionUnits;     ///< Region in page units (paint target)
     QRectF regionPt;        ///< Region in PDF points (render key)
     QPixmap pixmap;         ///< The rendered region
+    mutable quint64 lastUse = 0;
 
     bool isValid() const { return pageIndex >= 0 && !pixmap.isNull(); }
 
@@ -3938,6 +3940,8 @@ private:
     // ----- Performance/Memory Settings -----
     /// CUSTOMIZABLE: PDF cache capacity - higher = more RAM, smoother scrolling (range: 4-16)
     int m_pdfCacheCapacity = 6;  // Default for single column (visible + ±2 buffer)
+    static constexpr qint64 kPdfPageBudgetBytes = 192LL * 1024 * 1024;
+    mutable quint64 m_pdfCacheUseClock = 0;
     /// CUSTOMIZABLE: Max undo actions - higher = more RAM (range: 10-200)
     static const int MAX_UNDO_ACTIONS = 100;
     
@@ -4013,6 +4017,10 @@ private:
     // admission limit. No list of obsolete viewport positions is queued.
     int m_pdfRenderPageIndex = -1;
     QRectF m_pdfRenderRegion;
+    bool m_pdfRenderSpeculative = false;
+    bool m_pdfPrefetchEnabled = true;
+    QPoint m_pdfReadDirection = QPoint(0, 1);
+    QPointF m_pdfDirectionTravel;
     double m_pdfReservedPixels = 0;
     int m_pdfWorkerSlot = -1;
     std::shared_ptr<const int> m_pdfWorkerIdentity = std::make_shared<const int>(0);
@@ -4296,7 +4304,7 @@ private:
     QPixmap grabOpaqueViewport();
     void renderCanvas(QPainter& painter, const QRect& dirtyRect);
     void schedulePanFrameRefresh(bool contentChanged = false);
-    void refreshPanFrame();
+    void refreshPanFrame(bool includeContent = true);
     void resetViewportGesture();
     void repaintPdfRegion(const QRegion& dirty);
     
@@ -4342,7 +4350,8 @@ private:
      * Returns the cached pixmap, or a null QPixmap on a miss. Never renders, so
      * it is safe to call on the paint path while scrolling (see isScrolling()).
      */
-    QPixmap lookupCachedPdfPage(const QString& sourceId, int pageIndex, qreal dpi) const;
+    QPixmap lookupCachedPdfPage(const QString& sourceId, int pageIndex, qreal dpi,
+                               bool presented = false) const;
 
     
     /**
@@ -4354,7 +4363,8 @@ private:
      * @brief Admit at most one job for the latest viewport, visible pages first.
      */
     void doAsyncPdfPreload();
-    bool acquirePdfRenderSlot(double pixels, int pageIndex, const QRectF& region = QRectF());
+    bool acquirePdfRenderSlot(double pixels, int pageIndex, const QRectF& region = QRectF(),
+                              bool speculative = false);
     void releasePdfRenderSlot();
     void withdrawPdfRenderDemand();
     void discardOffscreenPdfRequest();
@@ -4363,6 +4373,18 @@ private:
     // per current demand; -1 means every slot is needed by the current view.
     int pdfPageCacheEvictionIndex() const;
     int pdfTileCacheEvictionIndex() const;
+    QSet<int> protectedPdfPages(bool speculative) const;
+    QSet<int> protectedPdfTiles(bool speculative) const;
+    bool makePdfPageCacheRoom(qint64 bytes, bool speculative, bool commit);
+    bool makePdfTileCacheRoom(qint64 bytes, bool speculative, bool commit,
+                              const PdfTileEntry* replacement = nullptr);
+    void notePdfPan(const QPointF& delta);
+    bool canPrefetchPdf() const;
+    QVector<int> pdfPageCandidates() const;
+    QRectF pdfPrefetchRect() const;
+    QVector<int> pagesInRect(const QRectF& viewRect) const;
+    QVector<QRectF> missingPdfRegions(const Page* page, const QRectF& region) const;
+    bool pdfResultFillsVisibleGap(const QString& source, int page, const QRectF& region = QRectF()) const;
 
     // ===== High-DPI tiled PDF rendering =====
     // Above kPdfDpiCap the whole page is never rendered at screen DPI; instead
@@ -4415,11 +4437,13 @@ private:
      *         page is off-screen or the inputs are degenerate.
      */
     PdfTileGeometry::TileRegion pdfTileRegionForPage(const Page* page, int pageIndex) const;
+    PdfTileGeometry::TileRegion pdfTileRegionForRect(const Page* page, int pageIndex,
+                                                    const QRectF& documentRect) const;
 
     /// Cache-only lookup: any cached tile for this page that intersects the
     /// visible part of the page. Never renders.
     QVector<PdfTileEntry> lookupCachedPdfTiles(const QString& sourceId, int pageIndex,
-                                               qreal tileDpi) const;
+                                               qreal tileDpi, const QRectF& presented = QRectF()) const;
 
     /// Paint cached tiles for one page (cache-only; safe on the paint path).
     void drawCachedPdfTiles(QPainter& painter, const Page* page, int pageIndex,
@@ -4429,7 +4453,7 @@ private:
     void doAsyncPdfTilePreload();
 
     /// Insert a freshly rendered tile without evicting current visible coverage.
-    void insertPdfTile(const PdfTileEntry& entry);
+    void insertPdfTile(const PdfTileEntry& entry, bool speculative = false);
 
     /// Drop tiles that cannot serve the current zoom (frees memory on zoom change).
     void prunePdfTiles();

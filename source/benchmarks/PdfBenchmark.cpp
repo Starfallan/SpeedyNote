@@ -175,6 +175,12 @@ public:
         snapshotSharp = (snapshotSharp - frameDirty) + (frameSharp & frameDirty);
         updatingFrame = false;
     }
+    bool hasPresentedPanShift = false;
+    QPoint presentedPanShift;
+    void panFramePresent(const QPoint& shift, qreal) override {
+        hasPresentedPanShift = true;
+        presentedPanShift = shift;
+    }
     QRegion visiblePdfArea(const QPointF& pan, qreal zoom) {
         QRegion result;
         if (!m_document || !(zoom > 0)) return result;
@@ -199,6 +205,7 @@ public:
     }
 protected:
     void paintEvent(QPaintEvent* event) override {
+        hasPresentedPanShift = false;
         drawn = QRegion();
         drawnSharp = QRegion();
         const double before = recording ? now() : 0;
@@ -212,7 +219,8 @@ protected:
             if (gesture) {
                 const QPointF delta = (m_gesture.targetPan - m_gesture.startPan) * -m_gesture.startZoom;
                 const QTransform logical = QTransform::fromScale(1 / frameDpr, 1 / frameDpr);
-                const QPoint shift(qRound(delta.x() * frameDpr), qRound(delta.y() * frameDpr));
+                const QPoint shift = hasPresentedPanShift ? presentedPanShift
+                    : QPoint(qRound(delta.x() * frameDpr), qRound(delta.y() * frameDpr));
                 content = logical.map(snapshotContent.translated(shift));
                 sharp = logical.map(snapshotSharp.translated(shift));
             } else {
@@ -254,12 +262,14 @@ int run(QApplication& app) {
     const QString scenario = value("--benchmark-scenario", "scroll");
     const bool dark = args.contains("--benchmark-dark");
     const bool coverage = !args.contains("--benchmark-no-coverage");
-    const bool hand = scenario == "hand" || scenario == "hand-read" || scenario == "hand-scroll";
-    const bool reading = scenario == "hand-read" || scenario == "hand-scroll";
+    const bool review = scenario == "hand-review" || scenario == "hand-review-scroll";
+    const bool hand = scenario == "hand" || scenario == "hand-read" || scenario == "hand-scroll" || review;
+    const bool reading = scenario == "hand-read" || scenario == "hand-scroll" || review;
     const double travelMs = reading ? 6000 : 3000;
-    const bool high = scenario == "pan" || scenario == "hand" || scenario == "hand-read";
+    const bool high = scenario == "pan" || scenario == "hand" || scenario == "hand-read" || scenario == "hand-review";
     if (output.isEmpty() || QFileInfo::exists(output) || !QFileInfo(input).isFile()
-        || !QStringList{"scroll", "pan", "hand", "jump", "hand-read", "hand-scroll"}.contains(scenario)) {
+        || !QStringList{"scroll", "pan", "hand", "jump", "hand-read", "hand-scroll",
+                        "hand-review", "hand-review-scroll"}.contains(scenario)) {
         qWarning("PDF benchmark: invalid input/scenario or output already exists");
         return 2;
     }
@@ -447,7 +457,21 @@ int run(QApplication& app) {
         if (hand && !handEnded && !viewport.isMeasuredPanActive()) {
             finish("gesture_interrupted"); return;
         }
-        if (scenario != "jump" && elapsed < travelMs) {
+        if (review && elapsed < travelMs * 2) {
+            // Repeated short returns during reading; finishes at the origin.
+            // Same twelve-second motion budget and two-screen maximum extent.
+            const double stops[] = {0, .5, .3, .8, .55, 1, .4, .8, 0};
+            const double legMs = travelMs / 4;
+            const int leg = std::min(7, int(elapsed / legMs));
+            const double fraction = (elapsed - leg * legMs) / legMs;
+            const int phase = stops[leg + 1] > stops[leg] ? 1 : 2;
+            if (viewport.phase != phase) {
+                viewport.phase = phase;
+                phases.append(QJsonObject{{"name", phase == 1 ? "forward" : "return"}, {"at_ms", now}});
+            }
+            viewport.panTo(origin + (destination - origin)
+                * (stops[leg] + (stops[leg + 1] - stops[leg]) * fraction));
+        } else if (scenario != "jump" && elapsed < travelMs) {
             const QPointF position = origin + (destination - origin) * (elapsed / travelMs);
             if (hand) viewport.panTo(position); else viewport.setPanOffset(position);
         } else if (scenario != "jump" && !hand && elapsed < travelMs + 500) {

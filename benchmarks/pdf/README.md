@@ -153,9 +153,30 @@ node benchmarks/pdf/bench.mjs run --exe ./speedynote.exe --suite out/pdf-benchma
 
 ## 比较候选改动
 
-当前候选在 Step4 持续按住加载的基础上，普通缩放提前准备一页，高倍提前准备一屏，并按实际使用记录保留回看内容。新露出条带立即合成，避免等 33 ms 内容刷新才显示纸色和缓存文字。预取没有增加 worker 或缓存条目数量，仍可能增加 CPU 和驻留图像；复杂冷页与快速跳页仍可能等待。
+当前 Step6 候选保持一页／一屏预取，减少 MuPDF 到 Qt 的整图复制、手势结果到达时的整屏合成，以及完全被后续不透明缓存覆盖的重复绘制。目标是正常阅读和回看的 CPU、内存与绘制耗时；没有降低 DPI、增大预取范围或增加线程。原生编译、像素验证和目标设备性能尚未验证，不能宣称十倍提速。
 
-探针新增准确呈现位移及往返阅读轨迹，**不能直接用旧 step4 报告做正式比较**。Actions 的 `pdf_benchmark=true` 加 `pdf_pan_reference=true` 会在同一次构建中提供 `speedynote.exe` 候选和 `speedynote-step4.exe` 对照，使用相同新版探针及 DLL。`step4-reference-build.json` 记录对照来源；对照为 `e6725d9` 应用源码，只有测量代码采用新版。对照编译失败时保留候选包并生成 `step4-reference-error.txt`，不执行 PDF 功能测试。脚本发现应用变化超出恢复范围会拒绝生成错误的对照。旧包中的 `speedynote-step3.exe` 仅适用于前一阶段比较。
+Actions 的 `pdf_benchmark=true` 加 `pdf_pan_reference=true` 在同一次构建中提供 `speedynote.exe` 和 **`speedynote-step5.exe`**，后者恢复 `39ad6a0` 的应用代码并使用相同测量代码、编译参数和 DLL。来源记在 `step5-reference-build.json`。不要从旧解压目录拿 `speedynote.exe` 作正式对照；库版本可能已经变化。对照构建失败仍保留候选，记录 `step5-reference-error.txt`，Actions 不执行 PDF 生命周期测试。
+
+从新包目录执行（沿用同一批 PDF，输出目录必须不存在）：
+
+```powershell
+./benchmarks/pdf/check-render-lifecycle.ps1 -BuildDirectory .
+node benchmarks/pdf/bench.mjs run --exe ./speedynote-step5.exe --against ./speedynote.exe --suite out/pdf-benchmark/corpus-real/suite.json --out out/pdf-benchmark/step6-paired --repeat 5
+node benchmarks/pdf/bench.mjs compare --baseline out/pdf-benchmark/step6-paired --candidate out/pdf-benchmark/step6-paired --out out/pdf-benchmark/step6-comparison.json
+node benchmarks/pdf/pan-suite.mjs out/pdf-benchmark/corpus-real/suite.json out/pdf-benchmark/step6-pan-suite.json
+node benchmarks/pdf/bench.mjs run --exe ./speedynote-step5.exe --against ./speedynote.exe --suite out/pdf-benchmark/step6-pan-suite.json --out out/pdf-benchmark/step6-hand-read --case real-hand-read --repeat 5
+node benchmarks/pdf/bench.mjs run --exe ./speedynote-step5.exe --against ./speedynote.exe --suite out/pdf-benchmark/step6-pan-suite.json --out out/pdf-benchmark/step6-hand-review --case real-hand-review --repeat 5
+```
+
+普通缩放正常阅读／回看分别用 `real-hand-scroll`／`real-hand-review-scroll`，使用不同输出目录。原十场景保留为压力及回归观测，极快真实 PDF 跨页不作为必须消除空白的目标。三次历史 Step4/Step5 数据显示 CPU 有升有降，且依赖与探针不同，不能用于宣称本次改动收益。
+
+本次 runner 修正多次往返轨迹的统计：`forward/return_unpainted_area_ms` 累计所有同方向区间，排除中间停留及末尾等待。新旧 runner 指纹不同，正式比较必须两端使用同一个新 runner。测量仍等待首屏清晰至少 0.5 秒及后台空闲才开始运动；CPU 计入准备期，但移动空白并不覆盖打开后立即拖动的情形。
+
+## 历史 Step5 验证
+
+Step5 在 Step4 持续按住加载的基础上，普通缩放提前准备一页，高倍提前准备一屏，并按实际使用记录保留回看内容。新露出条带立即合成，避免等 33 ms 内容刷新才显示纸色和缓存文字。预取没有增加 worker 或缓存条目数量，仍可能增加 CPU 和驻留图像；复杂冷页与快速跳页仍可能等待。
+
+Step5 探针新增准确呈现位移及往返阅读轨迹，**不能直接用旧 step4 报告做正式比较**。已发布 Step5 包提供 `speedynote.exe` 和 `speedynote-step4.exe`，使用相同新版探针及 DLL。`step4-reference-build.json` 记录对照来源 `e6725d9`，只有测量代码采用新版。以下命令仅适用于该历史包；当前 Step6 按上一节测量。
 
 从便携包根目录执行，沿用原 suite 即可对原有十个场景交替 A/B：
 

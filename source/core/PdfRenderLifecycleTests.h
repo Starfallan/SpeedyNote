@@ -25,6 +25,7 @@
 #include <QThreadPool>
 #include <QTimer>
 #include <QtConcurrent>
+#include <mupdf/fitz.h>
 
 class PdfRenderLifecycleTests {
     struct Checks {
@@ -393,6 +394,207 @@ class PdfRenderLifecycleTests {
             view.resetViewportGesture();
         }
         view.setDocument(nullptr);
+    }
+
+    static void panLocalDamage(const QString& path, Checks& c) {
+        auto document = open(path, c);
+        if (!document) return;
+        DocumentViewport view;
+        prepare(view, document.get());
+        // An opaque object models content arriving within an otherwise cached
+        // page; compare the entire snapshot, including all untouched pixels.
+        document->page(0)->backgroundType = Page::BackgroundType::None;
+        auto object = std::make_unique<ImageObject>();
+        QPixmap swatch(48, 40);
+        swatch.fill(Qt::red);
+        object->setPixmap(swatch);
+        object->size = QSizeF(48, 40);
+        object->position = QPointF(100, 120);
+        ImageObject* marker = object.get();
+        document->page(0)->addObject(std::move(object));
+        for (qreal dpr : {1.0, 1.25, 1.5, 2.0}) {
+            const QPointF origin = view.pagePosition(0);
+            view.m_panOffset = origin;
+            view.m_gesture.activeType = DocumentViewport::ViewportGestureState::Pan;
+            view.m_gesture.startZoom = view.zoomLevel();
+            view.m_gesture.startPan = view.m_gesture.targetPan = origin;
+            view.m_gesture.panFrameOrigin = origin;
+            view.m_gesture.frameDevicePixelRatio = dpr;
+            view.m_gesture.cachedFrame = QPixmap::fromImage(canvasImage(view, dpr));
+            for (const QPointF travel : {QPointF(0, 0), QPointF(7.3, 15.7), QPointF(-3.1, -5.7)}) {
+                view.updatePanGesture(origin + travel - view.m_gesture.targetPan);
+                // Arrival before the pending movement is painted.
+                swatch.fill(travel.isNull() ? Qt::blue : Qt::green);
+                marker->setPixmap(swatch);
+                const QRectF local(marker->position, marker->size);
+                const QRectF changed((local.topLeft() + origin - view.m_panOffset) * view.zoomLevel(),
+                                     local.size() * view.zoomLevel());
+                view.repaintPdfRegion(QRegion(changed.toAlignedRect()));
+                view.m_panFrameTimer->stop();
+                c.check(!view.m_gesture.panFrameDirty && !view.m_gesture.panFrameDamage.isEmpty(),
+                        "local PDF result schedules bounded snapshot damage");
+                const QRect damageBounds = view.m_gesture.panFrameDamage.boundingRect();
+                c.check(qint64(damageBounds.width()) * damageBounds.height() * 10
+                        < qint64(view.m_gesture.cachedFrame.width()) * view.m_gesture.cachedFrame.height(),
+                        "small content arrival dirties less than a tenth of the snapshot");
+                view.refreshPanFrame(false);
+                c.check(!view.m_gesture.panFrameDamage.isEmpty(), "movement preserves delayed content damage");
+                view.refreshPanFrame(true);
+                const QPointF demand = view.m_panOffset;
+                view.m_panOffset = view.m_gesture.startPan;
+                c.compareImages(view.m_gesture.cachedFrame.toImage().convertToFormat(QImage::Format_RGB32),
+                    canvasImage(view, dpr), QStringLiteral("local damage follows pan at DPR %1").arg(dpr));
+                view.m_panOffset = demand;
+                c.check(view.m_gesture.panFrameDamage.isEmpty(), "refresh consumes local damage");
+            }
+            view.repaintPdfRegion(QRegion(QRect(90, 110, 80, 60)));
+            view.schedulePanFrameRefresh(true);
+            view.m_panFrameTimer->stop();
+            view.refreshPanFrame(true);
+            c.check(!view.m_gesture.panFrameDirty && view.m_gesture.panFrameDamage.isEmpty(),
+                    "full invalidation consumes pending local damage");
+            view.resetViewportGesture();
+            c.check(view.m_gesture.panFrameDamage.isEmpty(), "gesture reset drops local damage");
+        }
+        view.setDocument(nullptr);
+    }
+
+    static void tileOverdraw(const QString& path, Checks& c) {
+        auto document = open(path, c);
+        if (!document) return;
+        DocumentViewport view;
+        prepare(view, document.get());
+        view.setZoomLevel(4.0);
+#ifdef SPEEDYNOTE_PDF_BENCHMARK
+        struct DrawCounter : PdfBenchmark::PaintSink {
+            int draws = 0;
+            void pdfDraw(const QRectF&, qreal) override { ++draws; }
+            void panFrameBegin(const QPoint&, const QRegion&, qreal) override {}
+            void panFrameEnd() override {}
+        } counter;
+        view.m_pdfBenchmarkSink = &counter;
+#endif
+        Page* page = document->page(0);
+        const QRectF pageRect(QPointF(), page->size);
+        view.m_panOffset = view.pagePosition(0) + QPointF(40, 40);
+        const QRectF region(20, 20, 220, 180);
+        for (qreal dpr : {1.0, 1.25, 1.5, 2.0}) for (int variant : {0, 1, 2, 3}) {
+            view.m_pdfTileCache.clear();
+            for (int i = 0; i < 2; ++i) {
+                PdfTileEntry entry;
+                entry.sourceId = page->pdfSourceId; entry.pageIndex = page->pdfPageNumber;
+                entry.dpi = view.pdfTileDpi(); entry.regionUnits = region;
+                if (i && variant == 1) entry.regionUnits.setWidth(50); // Partial overlap.
+                QImage pixels(1760, 1440, i && variant == 2
+                    ? QImage::Format_ARGB32_Premultiplied : QImage::Format_RGB32);
+                pixels.fill(i ? QColor(20, 80, 220, variant == 2 ? 100 : 255) : QColor(Qt::red));
+                entry.pixmap = QPixmap::fromImage(std::move(pixels));
+                view.m_pdfTileCache.append(entry);
+            }
+            const QSize size(qRound(view.width() * dpr), qRound(view.height() * dpr));
+            QImage expected(size, QImage::Format_RGB32), actual(size, QImage::Format_RGB32);
+            expected.setDevicePixelRatio(dpr); actual.setDevicePixelRatio(dpr);
+            expected.fill(Qt::white); actual.fill(Qt::white);
+            auto configure = [&](QPainter& painter) {
+                if (variant == 3) painter.setOpacity(.5);
+                painter.setClipRect(QRect(10, 10, 400, 200));
+                painter.translate((view.pagePosition(0) - view.m_panOffset) * view.zoomLevel());
+                painter.scale(view.zoomLevel(), view.zoomLevel());
+            };
+            {
+                QPainter painter(&expected); configure(painter);
+                for (const auto& tile : view.m_pdfTileCache)
+                    painter.drawPixmap(tile.regionUnits, tile.pixmap, QRectF(tile.pixmap.rect()));
+            }
+            {
+                QPainter painter(&actual); configure(painter);
+#ifdef SPEEDYNOTE_PDF_BENCHMARK
+                counter.draws = 0;
+#endif
+                view.drawCachedPdfTiles(painter, page, 0, pageRect);
+            }
+#ifdef SPEEDYNOTE_PDF_BENCHMARK
+            c.check(counter.draws == (variant == 0 ? 1 : 2),
+                    "skip fully obscured blits but retain partial, transparent and reduced-opacity layers");
+#endif
+            c.compareImages(actual, expected, QStringLiteral("opaque/partial/transparent tile overdraw %1 DPR %2")
+                .arg(variant).arg(dpr));
+        }
+#ifdef SPEEDYNOTE_PDF_BENCHMARK
+        view.m_pdfBenchmarkSink = nullptr;
+#endif
+        view.setDocument(nullptr);
+    }
+
+    // Independent old allocate-and-copy path checks both pixels and ownership.
+    static QImage copiedRaster(MuPdfProvider& provider, int index, qreal dpi, const QRectF& region) {
+        fz_context* ctx = provider.m_ctx;
+        fz_page* page = nullptr;
+        fz_pixmap* pixmap = nullptr;
+        fz_device* device = nullptr;
+        QImage result;
+        fz_var(page); fz_var(pixmap); fz_var(device);
+        fz_try(ctx) {
+            page = fz_load_page(ctx, provider.m_doc, index);
+            const fz_rect bounds = fz_bound_page(ctx, page);
+            fz_rect clip = bounds;
+            const float scale = float(dpi / 72.0);
+            fz_matrix ctm = fz_scale(scale, scale);
+            if (!region.isEmpty()) {
+                clip = fz_intersect_rect(bounds, fz_make_rect(bounds.x0 + float(region.x()),
+                    bounds.y0 + float(region.y()), bounds.x0 + float(region.right()), bounds.y0 + float(region.bottom())));
+                ctm.e -= clip.x0 * scale; ctm.f -= clip.y0 * scale;
+            }
+            const fz_irect bbox = fz_round_rect(fz_transform_rect(clip, ctm));
+            pixmap = fz_new_pixmap_with_bbox(ctx, fz_device_bgr(ctx), bbox, nullptr, 1);
+            fz_clear_pixmap_with_value(ctx, pixmap, 255);
+            device = fz_new_draw_device(ctx, ctm, pixmap);
+            fz_run_page(ctx, page, device, fz_identity, nullptr);
+            fz_close_device(ctx, device);
+            result = QImage(bbox.x1 - bbox.x0, bbox.y1 - bbox.y0, QImage::Format_ARGB32);
+            if (result.isNull()) fz_throw(ctx, FZ_ERROR_GENERIC, "Reference image allocation failed");
+            const auto* samples = fz_pixmap_samples(ctx, pixmap);
+            const int stride = fz_pixmap_stride(ctx, pixmap);
+            for (int y = 0; y < result.height(); ++y) {
+                auto* row = reinterpret_cast<QRgb*>(result.scanLine(y));
+                for (int x = 0; x < result.width(); ++x) {
+                    const auto* px = samples + y * stride + x * 4;
+                    row[x] = qRgba(px[2], px[1], px[0], px[3]);
+                }
+            }
+        }
+        fz_always(ctx) {
+            fz_drop_device(ctx, device); fz_drop_pixmap(ctx, pixmap); fz_drop_page(ctx, page);
+        }
+        fz_catch(ctx) { return {}; }
+        return result;
+    }
+
+    static void rasterOwnership(const QString& path, Checks& c) {
+        MuPdfProvider reference(path);
+        for (int page = 0; page < 3; ++page) for (qreal dpi : {72.0, 144.0, 384.0}) {
+            const QRectF region = dpi == 384 ? QRectF(7.25, 12.5, 90.5, 110.25) : QRectF();
+            const QImage expected = copiedRaster(reference, page, dpi, region);
+            QImage actual;
+            {
+                MuPdfProvider provider(path);
+                actual = region.isEmpty() ? provider.renderPageToImage(page, dpi)
+                                         : provider.renderPageRegionToImage(page, dpi, region);
+                provider.trimStore();
+            }
+            c.check(!expected.isNull() && !actual.isNull() && !actual.hasAlphaChannel(),
+                    "raster result is opaque and survives provider destruction");
+            c.compareImages(actual.convertToFormat(QImage::Format_ARGB32), expected,
+                    QStringLiteral("owned raster matches legacy copy page %1 DPI %2").arg(page).arg(dpi));
+            const QImage shared = actual;
+            QImage darkReference = expected.copy();
+            DarkModeUtils::invertImageLightness(actual);
+            DarkModeUtils::invertImageLightness(darkReference);
+            c.compareImages(actual.convertToFormat(QImage::Format_ARGB32), darkReference,
+                    QStringLiteral("opaque dark pixels match ARGB32 page %1 DPI %2").arg(page).arg(dpi));
+            c.compareImages(shared.convertToFormat(QImage::Format_ARGB32), expected,
+                    QStringLiteral("dark conversion detaches shared raster page %1 DPI %2").arg(page).arg(dpi));
+        }
     }
 
     static void textClipPreservation(Checks& c) {
@@ -964,6 +1166,9 @@ public:
         livePan(pdfPath, c, true);
         panPixelAlignment(pdfPath, c);
         panBeforeTimer(pdfPath, c);
+        panLocalDamage(pdfPath, c);
+        tileOverdraw(pdfPath, c);
+        rasterOwnership(pdfPath, c);
         textClipPreservation(c);
         latestDemand(pdfPath, c, false);
         latestDemand(pdfPath, c, true);
@@ -977,7 +1182,10 @@ public:
         const QString geometryPath = temporary.filePath("geometry.pdf");
         const bool geometryWritten = writeGeometryPdf(geometryPath);
         c.check(geometryWritten, "writes rotated/cropped PDF for region comparisons");
-        if (geometryWritten) regionReuse(geometryPath, c);
+        if (geometryWritten) {
+            regionReuse(geometryPath, c);
+            rasterOwnership(geometryPath, c);
+        }
         completedResultReuse(pdfPath, c, false);
         completedResultReuse(pdfPath, c, true);
         workerDarkMode(pdfPath, c, false, false);

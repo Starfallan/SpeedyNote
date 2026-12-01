@@ -93,8 +93,9 @@ void invertImageLightness(QImage& image, const QVector<QRect>& imageRegions)
 {
     if (image.isNull()) return;
 
-    // Convert to non-premultiplied ARGB32 for correct per-pixel manipulation
-    if (image.format() != QImage::Format_ARGB32) {
+    // RGB32 is already opaque, non-premultiplied QRgb storage. Preserve it so
+    // opaque PDF results do not allocate/convert another full raster here.
+    if (image.format() != QImage::Format_ARGB32 && image.format() != QImage::Format_RGB32) {
         image = image.convertToFormat(QImage::Format_ARGB32);
     }
 

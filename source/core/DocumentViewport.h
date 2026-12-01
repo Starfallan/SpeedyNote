@@ -4194,6 +4194,7 @@ private:
         QPointF panFrameOrigin;                     ///< Fixed origin, avoids accumulated rounding
         QPoint panFramePixelOffset;
         bool panFrameDirty = false;                  ///< Content changed, not just position
+        QRegion panFrameDamage;                      ///< Local damage in snapshot physical pixels
         bool panFrameRefreshDue = false;
         
         bool isActive() const { return activeType != None; }
@@ -4203,6 +4204,7 @@ private:
             cachedFrame = QPixmap();
             initialCentroidSet = false;
             panFrameDirty = false;
+            panFrameDamage = QRegion();
             panFrameRefreshDue = false;
             panFramePixelOffset = QPoint();
         }

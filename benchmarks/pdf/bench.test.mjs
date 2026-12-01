@@ -109,6 +109,23 @@ test('summary uses conventional median/MAD, never pools frame percentiles', () =
   assert.equal(compareRuns([result(0)], [result(5)]).rows[0].change_percent, null);
 });
 
+test('review sums repeated forward and return intervals without pauses or settling', () => {
+  const r = result();
+  r.motion_start_ms = 100;
+  r.motion_end_ms = 700;
+  r.measurement_end_ms = 1000;
+  r.frames = [frame(0, 1), frame(200, .5), frame(400, .25), frame(600, 0)];
+  r.phases = [
+    { name: 'forward', at_ms: 100 }, { name: 'return', at_ms: 200 },
+    { name: 'pause', at_ms: 300 }, { name: 'forward', at_ms: 400 },
+    { name: 'return', at_ms: 500 }, { name: 'settle', at_ms: 700 }
+  ];
+  const metrics = enrich(r).metrics;
+  assert.equal(metrics.forward_unpainted_area_ms, 125);
+  assert.equal(metrics.return_unpainted_area_ms, 75);
+  assert.equal(metrics.unpainted_area_ms, 250);
+});
+
 test('a timeout or missing side prevents a success-only comparison', () => {
   const failed = result(); failed.status = 'final_timeout';
   assert.equal(compareRuns([result()], [result(), failed]).rows.length, 0);

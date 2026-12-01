@@ -5457,10 +5457,17 @@ void DocumentViewport::refreshPanFrame(bool includeContent)
     const QRect frameRect = m_gesture.cachedFrame.rect();
     QRegion exposed;
     // scroll operates on physical pixels, and must precede the QPainter.
-    if (!shift.isNull())
+    const bool fullRefresh = includeContent && m_gesture.panFrameDirty;
+    if (!shift.isNull() && !fullRefresh)
         m_gesture.cachedFrame.scroll(shift.x(), shift.y(), frameRect, &exposed);
-    if (includeContent && m_gesture.panFrameDirty) exposed = QRegion(frameRect);
-    if (includeContent) m_gesture.panFrameDirty = false;
+    // Local damage follows the snapshot even while the content timer waits.
+    m_gesture.panFrameDamage = m_gesture.panFrameDamage.translated(shift) & frameRect;
+    if (fullRefresh) exposed = QRegion(frameRect);
+    else if (includeContent) exposed += m_gesture.panFrameDamage;
+    if (includeContent) {
+        m_gesture.panFrameDirty = false;
+        m_gesture.panFrameDamage = QRegion();
+    }
     if (exposed.isEmpty()) return;
 
     m_gesture.panFramePixelOffset = pixelOffset;
@@ -5498,9 +5505,21 @@ void DocumentViewport::refreshPanFrame(bool includeContent)
 void DocumentViewport::repaintPdfRegion(const QRegion& dirty)
 {
     if (dirty.isEmpty()) return;
-    if (m_gesture.activeType == ViewportGestureState::Pan)
-        schedulePanFrameRefresh(true);
-    else
+    if (m_gesture.activeType == ViewportGestureState::Pan) {
+        // The callback's dirty region is relative to current demand, whereas
+        // the snapshot may still be at the previous paint's integer pose.
+        const qreal dpr = m_gesture.frameDevicePixelRatio;
+        const QPointF movement = (m_gesture.panFrameOrigin - m_panOffset)
+            * (m_gesture.startZoom * dpr);
+        const QPoint snapshotOffset = m_gesture.panFramePixelOffset
+            - QPoint(qRound(movement.x()), qRound(movement.y()));
+        for (const QRect& part : dirty) {
+            m_gesture.panFrameDamage += QRectF(part.x() * dpr, part.y() * dpr,
+                part.width() * dpr, part.height() * dpr).toAlignedRect()
+                    .adjusted(-1, -1, 1, 1).translated(snapshotOffset);
+        }
+        schedulePanFrameRefresh(false);
+    } else
         update(dirty);
 }
 
@@ -6277,7 +6296,7 @@ void DocumentViewport::doAsyncPdfPreload()
             }
 
             // SAFE: QPixmap::fromImage on main thread
-            QPixmap pixmap = QPixmap::fromImage(pdfImage);
+            QPixmap pixmap = QPixmap::fromImage(std::move(pdfImage));
             
             // Add to cache (thread-safe access to shared cache)
             QMutexLocker locker(&m_pdfCacheMutex);
@@ -22055,10 +22074,32 @@ void DocumentViewport::drawCachedPdfTiles(QPainter& painter, const Page* page, i
         lookupCachedPdfTiles(page->pdfSourceId, page->pdfPageNumber, tileDpi,
             visibleRect().translated(-pagePosition(pageIndex)).intersected(pageRect));
 
-    for (const PdfTileEntry& tile : tiles) {
-        if (!tile.regionUnits.intersects(pageRect)) {
-            continue;
+    const qreal edgeGuard = 1.0 / (m_zoomLevel * painter.device()->devicePixelRatioF());
+    QRectF painted = visibleRect().translated(-pagePosition(pageIndex))
+        .adjusted(-edgeGuard, -edgeGuard, edgeGuard, edgeGuard).intersected(pageRect);
+    if (painter.hasClipping()) painted = painted.intersected(painter.clipBoundingRect()
+        .adjusted(-edgeGuard, -edgeGuard, edgeGuard, edgeGuard));
+    const bool opaqueComposition = painter.opacity() == 1.0
+        && painter.compositionMode() == QPainter::CompositionMode_SourceOver;
+    for (int i = 0; i < tiles.size(); ++i) {
+        const PdfTileEntry& tile = tiles[i];
+        const QRectF contribution = tile.regionUnits.intersected(painted);
+        if (contribution.isEmpty()) continue;
+        // Later opaque tiles replace earlier pixels. A few rectangle checks
+        // avoid issuing a full blit that would be completely overwritten; no
+        // per-pixel mask, fragmented clips or changes to sampling are needed.
+        bool covered = false;
+        for (int j = i + 1; opaqueComposition && j < tiles.size(); ++j) {
+            // Keep one physical pixel at a later tile's boundary: fractional
+            // transforms may antialias that edge rather than fully replace it.
+            if (!tiles[j].pixmap.hasAlphaChannel()
+                && tiles[j].regionUnits.adjusted(edgeGuard, edgeGuard, -edgeGuard, -edgeGuard)
+                    .contains(contribution)) {
+                covered = true;
+                break;
+            }
         }
+        if (covered) continue;
         // The tile was rendered at the DPI the screen needs, so this is a 1:1
         // blit even though it goes through the zoomed painter transform.
         painter.drawPixmap(tile.regionUnits, tile.pixmap, QRectF(tile.pixmap.rect()));
@@ -22306,7 +22347,7 @@ void DocumentViewport::doAsyncPdfTilePreload()
                 if (!makePdfTileCacheRoom(qint64(tileImage.sizeInBytes()), protectHistory, false, &entry)) return;
             }
 
-            entry.pixmap = QPixmap::fromImage(tileImage);
+            entry.pixmap = QPixmap::fromImage(std::move(tileImage));
             insertPdfTile(entry, protectHistory);
 
             const QRegion dirty = protectHistory ? QRegion() : pdfRepaintRegion(sourceId, pdfPageNum, regionUnits);

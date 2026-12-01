@@ -156,11 +156,21 @@ export function enrich(result) {
     output.metrics.unsharp_area_ms = unsharp.area_ms;
     output.metrics.mean_unpainted_fraction = missing.fraction;
     output.metrics.coverage_measured_ms = missing.measured_ms;
-    const returning = result.phases.find(p => p.name === 'return')?.at_ms;
-    const pause = result.phases.find(p => p.name === 'pause')?.at_ms;
-    if (returning !== undefined) {
-      output.metrics.forward_unpainted_area_ms = coverageIntegral(result.frames, result.motion_start_ms, pause ?? returning).area_ms;
-      output.metrics.return_unpainted_area_ms = coverageIntegral(result.frames, returning, result.motion_end_ms).area_ms;
+    if (result.phases.some(p => p.name === 'return')) {
+      // Reading/review can alternate directions many times. Sum each labelled
+      // interval, excluding pauses and final settling, instead of assigning
+      // everything after the first return to the return metric.
+      const area = { forward: 0, return: 0 };
+      let direction = 'forward', start = result.motion_start_ms;
+      for (const phase of [...result.phases, { name: 'settle', at_ms: result.motion_end_ms }]) {
+        const end = Math.max(start, Math.min(phase.at_ms, result.motion_end_ms));
+        if (Object.hasOwn(area, direction))
+          area[direction] += coverageIntegral(result.frames, start, end).area_ms;
+        start = end;
+        direction = phase.name;
+      }
+      output.metrics.forward_unpainted_area_ms = area.forward;
+      output.metrics.return_unpainted_area_ms = area.return;
     }
   }
   return output;

@@ -132,6 +132,7 @@ Status: proposed
 ## Related records
 
 - [一页与一屏预取](../../implemented/architecture/2026-12-01-pdf-read-ahead-and-return-cache.md)：实现前方准备、回看使用记录和即时新条带合成，数值仍需性能验证。
+- [像素存储与局部合成](../../implemented/architecture/2026-12-01-pdf-raster-storage-and-composition.md)：移除结果像素复制、保留手势局部更新并跳过完全遮挡的旧图；十倍目标尚无实测支持。
 
 - [按住平移实时内容](../../implemented/bug-fix/2026-11-27-pdf-pan-live-content.md)：实现目标视口加载和受控截图更新；正常阅读与快速移动分别测量，Surface 性能待验证。临时低清预览仍为后续独立选择。
 

@@ -291,40 +291,33 @@ bool rasterWithinBudget(int width, int height)
 }
 
 /**
- * @brief Copy a BGRA MuPDF pixmap row by row into a fresh QImage.
+ * @brief Let MuPDF rasterise into storage owned by the returned QImage.
  *
- * Fills @p out and throws (via fz_throw) on failure, so it must be called
+ * Allocates @p out and throws (via fz_throw) on failure, so it must be called
  * inside an fz_try block -- it cannot return a value early without skipping the
  * enclosing fz_always cleanup.
  */
-void pixmapToQImageInto(fz_context* ctx, fz_pixmap* pix, QImage& out)
+fz_pixmap* pixmapForQImage(fz_context* ctx, fz_irect bbox, QImage& out)
 {
-    const int width = fz_pixmap_width(ctx, pix);
-    const int height = fz_pixmap_height(ctx, pix);
-    const int stride = fz_pixmap_stride(ctx, pix);
-    unsigned char* samples = fz_pixmap_samples(ctx, pix);
-
-    // Verify data is valid before copy
-    if (!samples || stride < width * 4) {
-        qWarning() << "MuPdfProvider: Invalid pixmap data - samples:" << (samples ? "valid" : "null")
-                   << "stride:" << stride << "expected:" << (width * 4);
-        fz_throw(ctx, FZ_ERROR_GENERIC, "Invalid pixmap data");
-    }
-
-    // Use Format_ARGB32 which matches BGRA byte order on little-endian (ARM)
-    out = QImage(width, height, QImage::Format_ARGB32);
-    if (out.isNull()) {
-        qWarning() << "MuPdfProvider: Failed to allocate QImage" << width << "x" << height;
+    const int width = bbox.x1 - bbox.x0;
+    const int height = bbox.y1 - bbox.y0;
+    // Page backgrounds are cleared to opaque white below. Source transparency
+    // is composited onto it by MuPDF, so Qt need not scan/convert alpha again.
+#if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+    out = QImage(width, height, QImage::Format_RGB32);
+    fz_colorspace* colorspace = fz_device_bgr(ctx);
+#else
+    out = QImage(width, height, QImage::Format_RGBX8888);
+    fz_colorspace* colorspace = fz_device_rgb(ctx);
+#endif
+    if (out.isNull() || out.bytesPerLine() != qint64(width) * 4) {
         fz_throw(ctx, FZ_ERROR_GENERIC, "Failed to allocate QImage");
     }
-
-    // Copy row by row, using QImage's bytesPerLine for destination stride
-    for (int y = 0; y < height; ++y) {
-        unsigned char* dst = out.scanLine(y);
-        const unsigned char* src = samples + y * stride;
-        // Use memmove instead of memcpy for safety with potential overlap/alignment
-        memmove(dst, src, width * 4);
-    }
+    // The supplied-data API borrows the pixels; fz_drop_pixmap never frees
+    // them. Keep out unique and untouched until the device and pixmap have
+    // been dropped in fz_always, including on rendering failure. QImage then
+    // owns the result independently of the provider/context/worker lifetime.
+    return fz_new_pixmap_with_bbox_and_data(ctx, colorspace, bbox, nullptr, 1, out.bits());
 }
 
 } // namespace
@@ -441,8 +434,7 @@ QImage MuPdfProvider::renderPageToImage(int pageIndex, qreal dpi) const
             fz_throw(m_ctx, FZ_ERROR_GENERIC, "Invalid page bounds");
         }
         
-        // Create pixmap (BGRA for Qt compatibility)
-        pix = fz_new_pixmap_with_bbox(m_ctx, fz_device_bgr(m_ctx), bbox, nullptr, 1);
+        pix = pixmapForQImage(m_ctx, bbox, result);
         if (!pix) {
             fz_throw(m_ctx, FZ_ERROR_GENERIC, "Failed to create pixmap");
         }
@@ -458,8 +450,6 @@ QImage MuPdfProvider::renderPageToImage(int pageIndex, qreal dpi) const
         fz_drop_device(m_ctx, dev);
         dev = nullptr;
         
-        // Convert to QImage
-        pixmapToQImageInto(m_ctx, pix, result);
     }
     fz_always(m_ctx) {
         // Drop the device here too: a throw from fz_run_page() used to leak it.
@@ -549,7 +539,7 @@ QImage MuPdfProvider::renderPageRegionToImage(int pageIndex, qreal dpi,
 
         const bool cached = prepareRegionCache(page, pageIndex);
 
-        pix = fz_new_pixmap_with_bbox(m_ctx, fz_device_bgr(m_ctx), bbox, nullptr, 1);
+        pix = pixmapForQImage(m_ctx, bbox, result);
         if (!pix) {
             fz_throw(m_ctx, FZ_ERROR_GENERIC, "Failed to create pixmap");
         }
@@ -573,7 +563,6 @@ QImage MuPdfProvider::renderPageRegionToImage(int pageIndex, qreal dpi,
         fz_drop_device(m_ctx, dev);
         dev = nullptr;
 
-        pixmapToQImageInto(m_ctx, pix, result);
     }
     fz_always(m_ctx) {
         if (dev) fz_drop_device(m_ctx, dev);

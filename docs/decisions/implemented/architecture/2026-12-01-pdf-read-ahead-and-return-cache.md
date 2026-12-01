@@ -49,6 +49,8 @@ Benchmark 新增 `hand-review` 与 `hand-review-scroll`，12 秒内多次前进�
 
 ## Related records
 
+- [像素存储与局部合成](2026-12-01-pdf-raster-storage-and-composition.md)：预取范围保留，PDF 到达改为局部截图更新，并减少像素复制和完全遮挡的重复绘制；原生及性能验证待完成。
+
 检索现有记录：下列三篇部分重叠并互链；区域执行复用、请求生命周期、Benchmark 和手动验证约束继续适用；被拒初版不恢复，没有完全吸收或需归档的记录。
 
 - [性能优先提案](../../proposed/architecture/2026-11-27-pdf-performance-first.md)：本篇落实其中有限预取与回看呈现部分，整体性能验收仍未完成。

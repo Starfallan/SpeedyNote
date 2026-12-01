@@ -49,6 +49,8 @@ DPR 1.25/1.5 的截图严格像素比较失败；增量裁剪现在按物理像�
 
 ## Related records
 
+- [像素存储与局部合成](../architecture/2026-12-01-pdf-raster-storage-and-composition.md)：PDF 结果到达使用随截图移动的局部脏区，全局失效仍刷新全图。
+
 - [一页与一屏预取及回看缓存](../architecture/2026-12-01-pdf-read-ahead-and-return-cache.md)：新露出条带立即合成，33 ms timer 继续合并内容更新；增加定时刷新前的呈现检查，修正本篇测试范围的遗漏。
 
 检索现有 PDF 记录：性能优先提案、可见需求调度、Benchmark 与本篇部分重叠，互链并保留各自决定；区域复用、生命周期身份和手动验证约束继续成立；被拒初版无需再修改，没有完全取代或归档的记录。

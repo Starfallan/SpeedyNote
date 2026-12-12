@@ -9,6 +9,7 @@
 // ============================================================================
 
 #include "../strokes/VectorStroke.h"
+#include "../core/MemoryBudget.h"
 
 #include <QString>
 #include <QVector>
@@ -77,6 +78,17 @@ public:
     void addStroke(VectorStroke&& stroke) {
         m_strokes.append(std::move(stroke));
         markStrokePending();
+    }
+
+    /**
+     * @brief Replace all strokes in bulk by moving them in O(1).
+     *
+     * Used during tile deserialization to avoid copying every stroke and
+     * triggering per-stroke pending/cache bookkeeping.
+     */
+    void setStrokesBulk(QVector<VectorStroke>&& strokes) {
+        m_strokes = std::move(strokes);
+        invalidateStrokeCache();
     }
     
     /**
@@ -291,6 +303,26 @@ public:
      */
     static StrokePolygonResult buildStrokePolygon(const VectorStroke& stroke) {
         StrokePolygonResult result;
+        QVector<StrokePoint> subdividedScratch;
+        buildStrokePolygonInto(stroke, result, subdividedScratch);
+        return result;
+    }
+
+    /**
+     * @brief Zero-allocation-per-stroke polygon builder using caller-owned scratch buffers.
+     *
+     * Eliminates the per-stroke halfWidths/leftEdge/rightEdge/subdivided heap
+     * allocations by writing left-edge vertices forward and right-edge vertices
+     * backward directly into @p result.polygon.
+     */
+    static void buildStrokePolygonInto(const VectorStroke& stroke,
+                                       StrokePolygonResult& result,
+                                       QVector<StrokePoint>& subdividedScratch) {
+        result.polygon.clear();
+        result.isSinglePoint = false;
+        result.hasRoundCaps = false;
+        result.startCapRadius = 0;
+        result.endCapRadius = 0;
         
         if (stroke.points.size() < 2) {
             // Single point - just a dot
@@ -303,85 +335,64 @@ public:
                 qreal width = stroke.baseThickness * stroke.points[0].pressure;
                 result.startCapRadius = width / 2.0;
             }
-            return result;
+            return;
         }
         
-        // Smooth the stroke points with Catmull-Rom interpolation.
-        // This inserts intermediate points along a smooth curve between each
-        // pair of stored points, eliminating the visible polyline edges that
-        // appear when zoomed in. For 2-point strokes (straight lines),
-        // catmullRomSubdivide returns them unchanged.
-        const QVector<StrokePoint>& pts = catmullRomSubdivide(stroke.points);
+        // Smooth the stroke points with Catmull-Rom interpolation into scratch.
+        // For 2-point strokes (straight lines), read stroke.points directly with
+        // zero copy.
+        const QVector<StrokePoint>* ptsPtr = &stroke.points;
+        if (stroke.points.size() >= 3) {
+            catmullRomSubdivideInto(stroke.points, subdividedScratch);
+            ptsPtr = &subdividedScratch;
+        }
+        const QVector<StrokePoint>& pts = *ptsPtr;
         const int n = static_cast<int>(pts.size());
+        const qreal halfBaseThickness = stroke.baseThickness * 0.5;
         
-        // Pre-calculate half-widths for each point
-        QVector<qreal> halfWidths(n);
-        for (int i = 0; i < n; ++i) {
-            // See comment above: minimum-width floor is applied in
-            // DocumentViewport at capture time, not here.
-            qreal width = stroke.baseThickness * pts[i].pressure;
-            halfWidths[i] = width / 2.0;
-        }
-        
-        // Build the stroke outline polygon
-        // Left edge goes forward, right edge goes backward
-        QVector<QPointF> leftEdge(n);
-        QVector<QPointF> rightEdge(n);
+        // Build the stroke outline polygon directly:
+        // [0 .. n-1] = left edge forward, [n .. 2n-1] = right edge backward.
+        result.polygon.resize(n * 2);
+        QPointF* polyData = result.polygon.data();
+        const int lastPolyIdx = n * 2 - 1;
         
         for (int i = 0; i < n; ++i) {
             const QPointF& pos = pts[i].pos;
-            qreal hw = halfWidths[i];
+            const qreal hw = halfBaseThickness * pts[i].pressure;
             
             // Calculate perpendicular direction
             QPointF tangent;
             if (i == 0) {
-                // First point: use direction to next point
                 tangent = pts[1].pos - pos;
             } else if (i == n - 1) {
-                // Last point: use direction from previous point
                 tangent = pos - pts[n - 2].pos;
             } else {
-                // Middle points: average of incoming and outgoing directions
                 tangent = pts[i + 1].pos - pts[i - 1].pos;
             }
             
             // Normalize tangent
-            qreal len = qSqrt(tangent.x() * tangent.x() + tangent.y() * tangent.y());
-            if (len < 0.0001) {
-                // Degenerate case: use arbitrary perpendicular
-                tangent = QPointF(1.0, 0.0);
-                len = 1.0;
+            const qreal lenSq = tangent.x() * tangent.x() + tangent.y() * tangent.y();
+            qreal perpX, perpY;
+            if (lenSq < 1e-8) {
+                // Degenerate case: tangent = (1, 0) -> perp = (0, 1)
+                perpX = 0.0;
+                perpY = hw;
+            } else {
+                const qreal invLen = hw / qSqrt(lenSq);
+                perpX = -tangent.y() * invLen;
+                perpY =  tangent.x() * invLen;
             }
-            tangent /= len;
             
-            // Perpendicular vector (rotate 90 degrees)
-            QPointF perp(-tangent.y(), tangent.x());
-            
-            // Calculate left and right edge points
-            leftEdge[i] = pos + perp * hw;
-            rightEdge[i] = pos - perp * hw;
-        }
-        
-        // Build polygon: left edge forward, then right edge backward
-        result.polygon.reserve(n * 2);
-        
-        for (int i = 0; i < n; ++i) {
-            result.polygon << leftEdge[i];
-        }
-        for (int i = n - 1; i >= 0; --i) {
-            result.polygon << rightEdge[i];
+            polyData[i] = QPointF(pos.x() + perpX, pos.y() + perpY);
+            polyData[lastPolyIdx - i] = QPointF(pos.x() - perpX, pos.y() - perpY);
         }
         
         // Set up round cap information
-        // Use first/last smoothed points (which equal the original stroke endpoints,
-        // since Catmull-Rom passes through its control points)
         result.hasRoundCaps = true;
         result.startCapCenter = pts.first().pos;
-        result.startCapRadius = halfWidths[0];
+        result.startCapRadius = halfBaseThickness * pts.first().pressure;
         result.endCapCenter = pts.last().pos;
-        result.endCapRadius = halfWidths[n - 1];
-        
-        return result;
+        result.endCapRadius = halfBaseThickness * pts.last().pressure;
     }
     
     /**
@@ -420,7 +431,20 @@ public:
      * where the caps overlap the stroke body.
      */
     static void renderStroke(QPainter& painter, const VectorStroke& stroke) {
-        StrokePolygonResult poly = buildStrokePolygon(stroke);
+        thread_local StrokePolygonResult poly;
+        thread_local QVector<StrokePoint> subdividedScratch;
+        buildStrokePolygonInto(stroke, poly, subdividedScratch);
+        // Cap retained scratch capacity after unusually massive strokes so
+        // budget-hardware RAM does not stay inflated.
+        struct ScratchCapGuard {
+            StrokePolygonResult& p;
+            QVector<StrokePoint>& s;
+            ~ScratchCapGuard() {
+                constexpr int kMaxRetained = 8192;
+                if (s.capacity() > kMaxRetained) { s.clear(); s.squeeze(); }
+                if (p.polygon.capacity() > kMaxRetained * 2) { p.polygon.clear(); p.polygon.squeeze(); }
+            }
+        } capGuard{poly, subdividedScratch};
         
         if (poly.isSinglePoint) {
             // Single point - draw a dot (no alpha compounding issue)
@@ -469,7 +493,7 @@ public:
                 return;
             }
             
-            QPixmap tempBuffer(bufW, bufH);
+            QImage tempBuffer(bufW, bufH, QImage::Format_ARGB32_Premultiplied);
             tempBuffer.setDevicePixelRatio(dpr);
             tempBuffer.fill(Qt::transparent);
             
@@ -494,7 +518,7 @@ public:
             painter.save();
             painter.resetTransform();
             painter.setOpacity(strokeAlpha / 255.0);
-            painter.drawPixmap(mappedBounds.topLeft(), tempBuffer);
+            painter.drawImage(mappedBounds.topLeft(), tempBuffer);
             painter.restore();
         } else {
             // Standard rendering for opaque strokes (no alpha compounding issue)
@@ -554,6 +578,7 @@ public:
         }
         
         QJsonArray strokesArray = obj["strokes"].toArray();
+        layer.m_strokes.reserve(strokesArray.size());
         for (const auto& val : strokesArray) {
             layer.m_strokes.append(VectorStroke::fromJson(val.toObject()));
         }
@@ -570,6 +595,12 @@ public:
     /// `DocumentViewport::chooseRenderTier` can decide when to switch the
     /// focused page/tile to the viewport-clipped focus cache.
     static constexpr int MAX_STROKE_CACHE_DIM = 4096;
+
+    /// Runtime hardware-adapted stroke cache dimension ceiling (2048 on
+    /// low-memory/32-bit devices, 3072 on 4 GB devices, 4096 on 8 GB+ devices).
+    static int maxStrokeCacheDim() noexcept {
+        return MemoryBudget::hostProfile().maxStrokeCacheDim;
+    }
 
     /// Render-tier dispatch for `renderTiered` / `renderExcludingTiered`.
     /// Selected per-paint per-tile by `DocumentViewport::chooseRenderTier`.
@@ -1042,54 +1073,65 @@ private:
      * Interpolated pressure is clamped to [0.1, 1.0] to prevent overshoot.
      */
     static QVector<StrokePoint> catmullRomSubdivide(const QVector<StrokePoint>& points) {
-        const int n = static_cast<int>(points.size());
-        if (n < 3) return points;  // Straight lines don't benefit from smoothing
-        
+        if (points.size() < 3) return points;
         QVector<StrokePoint> result;
+        catmullRomSubdivideInto(points, result);
+        return result;
+    }
+
+    static void catmullRomSubdivideInto(const QVector<StrokePoint>& points,
+                                        QVector<StrokePoint>& result) {
+        const int n = static_cast<int>(points.size());
+        if (n < 3) {
+            result = points;
+            return;
+        }
+
+        // Precomputed uniform Catmull-Rom basis weights for s = 1..4 (t = s / 4):
+        // q(t) = w0*P0 + w1*P1 + w2*P2 + w3*P3
+        static constexpr qreal kWeights[CURVE_SUBDIVISIONS][4] = {
+            // t = 0.25
+            { -0.0703125,  0.8671875,  0.2265625, -0.0234375 },
+            // t = 0.50
+            { -0.0625,     0.5625,     0.5625,    -0.0625    },
+            // t = 0.75
+            { -0.0234375,  0.2265625,  0.8671875, -0.0703125 },
+            // t = 1.00 (passes through P2)
+            {  0.0,        0.0,        1.0,        0.0       }
+        };
+
+        result.clear();
         result.reserve((n - 1) * CURVE_SUBDIVISIONS + 1);
-        
+        result.append(points[0]);
+
+        const StrokePoint* src = points.constData();
         for (int i = 0; i < n - 1; ++i) {
-            // Four control points: P0, P1, P2, P3
-            // Clamp at boundaries (duplicate endpoint)
-            const StrokePoint& p0 = points[qMax(0, i - 1)];
-            const StrokePoint& p1 = points[i];
-            const StrokePoint& p2 = points[i + 1];
-            const StrokePoint& p3 = points[qMin(n - 1, i + 2)];
-            
-            // Include start point of the first segment
-            if (i == 0) {
-                result.append(p1);
-            }
-            
-            // Interpolate CURVE_SUBDIVISIONS points between p1 and p2
-            for (int s = 1; s <= CURVE_SUBDIVISIONS; ++s) {
-                qreal t = static_cast<qreal>(s) / CURVE_SUBDIVISIONS;
-                qreal t2 = t * t;
-                qreal t3 = t2 * t;
-                
-                // Uniform Catmull-Rom: q(t) = 0.5 * [ (2·P1) + (-P0+P2)·t
-                //   + (2·P0 - 5·P1 + 4·P2 - P3)·t² + (-P0 + 3·P1 - 3·P2 + P3)·t³ ]
-                qreal x = 0.5 * (2.0 * p1.pos.x()
-                    + (-p0.pos.x() + p2.pos.x()) * t
-                    + (2.0 * p0.pos.x() - 5.0 * p1.pos.x() + 4.0 * p2.pos.x() - p3.pos.x()) * t2
-                    + (-p0.pos.x() + 3.0 * p1.pos.x() - 3.0 * p2.pos.x() + p3.pos.x()) * t3);
-                qreal y = 0.5 * (2.0 * p1.pos.y()
-                    + (-p0.pos.y() + p2.pos.y()) * t
-                    + (2.0 * p0.pos.y() - 5.0 * p1.pos.y() + 4.0 * p2.pos.y() - p3.pos.y()) * t2
-                    + (-p0.pos.y() + 3.0 * p1.pos.y() - 3.0 * p2.pos.y() + p3.pos.y()) * t3);
-                qreal pr = 0.5 * (2.0 * p1.pressure
-                    + (-p0.pressure + p2.pressure) * t
-                    + (2.0 * p0.pressure - 5.0 * p1.pressure + 4.0 * p2.pressure - p3.pressure) * t2
-                    + (-p0.pressure + 3.0 * p1.pressure - 3.0 * p2.pressure + p3.pressure) * t3);
-                
+            const StrokePoint& p0 = src[i > 0 ? i - 1 : 0];
+            const StrokePoint& p1 = src[i];
+            const StrokePoint& p2 = src[i + 1];
+            const StrokePoint& p3 = src[i + 2 < n ? i + 2 : n - 1];
+
+            for (int s = 0; s < CURVE_SUBDIVISIONS - 1; ++s) {
+                const qreal w0 = kWeights[s][0];
+                const qreal w1 = kWeights[s][1];
+                const qreal w2 = kWeights[s][2];
+                const qreal w3 = kWeights[s][3];
+
                 StrokePoint pt;
-                pt.pos = QPointF(x, y);
+                pt.pos = QPointF(
+                    w0 * p0.pos.x() + w1 * p1.pos.x() + w2 * p2.pos.x() + w3 * p3.pos.x(),
+                    w0 * p0.pos.y() + w1 * p1.pos.y() + w2 * p2.pos.y() + w3 * p3.pos.y());
+                const qreal pr = w0 * p0.pressure + w1 * p1.pressure
+                               + w2 * p2.pressure + w3 * p3.pressure;
                 pt.pressure = qBound(0.1, pr, 1.0);
                 result.append(pt);
             }
+            // At t = 1.0 the Catmull-Rom curve passes identically through P2.
+            StrokePoint endPt;
+            endPt.pos = p2.pos;
+            endPt.pressure = qBound(0.1, p2.pressure, 1.0);
+            result.append(endPt);
         }
-        
-        return result;
     }
     
     // Stroke cache for performance (Task 1.3.7 + Zoom-Aware + Incremental)
@@ -1403,10 +1445,11 @@ private:
     }
     
     static int computeCacheDivisor(const QSizeF& size, qreal zoom, qreal dpr) {
+        const int maxDim = maxStrokeCacheDim();
         int desiredMax = static_cast<int>(
             qMax(size.width(), size.height()) * zoom * dpr);
-        if (desiredMax <= MAX_STROKE_CACHE_DIM) return 1;
-        return (desiredMax + MAX_STROKE_CACHE_DIM - 1) / MAX_STROKE_CACHE_DIM;
+        if (desiredMax <= maxDim) return 1;
+        return (desiredMax + maxDim - 1) / maxDim;
     }
     
     static QSize cappedPhysicalSize(const QSizeF& size, qreal zoom, qreal dpr,

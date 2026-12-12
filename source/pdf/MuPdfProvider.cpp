@@ -16,6 +16,7 @@
 #include <QDebug>
 #include <QFile>
 #include <QMutexLocker>
+#include <utility>
 
 // CJK detection shared with PdfSearchEngine / DocumentViewport / OCR engines
 // so the "one PdfTextBox per CJK glyph" rule below stays consistent with the
@@ -250,6 +251,55 @@ QSizeF MuPdfProvider::pageSize(int pageIndex) const
     if (!isValid() || pageIndex < 0 || pageIndex >= m_pageCount) {
         return QSizeF();
     }
+
+    if (pdf_document* pdf = pdf_specifics(m_ctx, m_doc)) {
+        QSizeF fastSize;
+        bool ok = false;
+        fz_try(m_ctx) {
+            pdf_obj* pageObj = pdf_lookup_page_obj(m_ctx, pdf, pageIndex);
+            if (pageObj) {
+                pdf_obj* mediaObj = pdf_dict_get_inheritable(m_ctx, pageObj, PDF_NAME(MediaBox));
+                if (mediaObj) {
+                    fz_rect box = fz_normalize_rect(pdf_to_rect(m_ctx, mediaObj));
+                    pdf_obj* cropObj = pdf_dict_get_inheritable(m_ctx, pageObj, PDF_NAME(CropBox));
+                    if (cropObj) {
+                        fz_rect crop = fz_normalize_rect(pdf_to_rect(m_ctx, cropObj));
+                        fz_rect clipped = fz_intersect_rect(box, crop);
+                        if (!fz_is_empty_rect(clipped)) {
+                            box = clipped;
+                        }
+                    }
+                    float w = box.x1 - box.x0;
+                    float h = box.y1 - box.y0;
+                    if (w > 0.0f && h > 0.0f) {
+                        pdf_obj* userUnitObj = pdf_dict_gets(m_ctx, pageObj, "UserUnit");
+                        if (userUnitObj) {
+                            const float userUnit = pdf_to_real(m_ctx, userUnitObj);
+                            if (userUnit > 0.0f) {
+                                w *= userUnit;
+                                h *= userUnit;
+                            }
+                        }
+                        pdf_obj* rotObj = pdf_dict_get_inheritable(m_ctx, pageObj, PDF_NAME(Rotate));
+                        if (rotObj) {
+                            const int rot = ((pdf_to_int(m_ctx, rotObj) % 360) + 360) % 360;
+                            if (rot == 90 || rot == 270) {
+                                std::swap(w, h);
+                            }
+                        }
+                        fastSize = QSizeF(w, h);
+                        ok = true;
+                    }
+                }
+            }
+        }
+        fz_catch(m_ctx) {
+            ok = false;
+        }
+        if (ok) {
+            return fastSize;
+        }
+    }
     
     fz_rect bounds = fz_empty_rect;
     fz_try(m_ctx) {
@@ -262,6 +312,82 @@ QSizeF MuPdfProvider::pageSize(int pageIndex) const
     }
     
     return QSizeF(bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
+}
+
+QVector<QSizeF> MuPdfProvider::allPageSizes() const
+{
+    QMutexLocker locker(&m_mutex);
+    QVector<QSizeF> sizes;
+    if (!isValid() || m_pageCount <= 0) {
+        return sizes;
+    }
+
+    sizes.resize(m_pageCount);
+    pdf_document* pdf = pdf_specifics(m_ctx, m_doc);
+
+    for (int i = 0; i < m_pageCount; ++i) {
+        bool ok = false;
+        if (pdf) {
+            fz_try(m_ctx) {
+                pdf_obj* pageObj = pdf_lookup_page_obj(m_ctx, pdf, i);
+                if (pageObj) {
+                    pdf_obj* mediaObj = pdf_dict_get_inheritable(m_ctx, pageObj, PDF_NAME(MediaBox));
+                    if (mediaObj) {
+                        fz_rect box = fz_normalize_rect(pdf_to_rect(m_ctx, mediaObj));
+                        pdf_obj* cropObj = pdf_dict_get_inheritable(m_ctx, pageObj, PDF_NAME(CropBox));
+                        if (cropObj) {
+                            fz_rect crop = fz_normalize_rect(pdf_to_rect(m_ctx, cropObj));
+                            fz_rect clipped = fz_intersect_rect(box, crop);
+                            if (!fz_is_empty_rect(clipped)) {
+                                box = clipped;
+                            }
+                        }
+                        float w = box.x1 - box.x0;
+                        float h = box.y1 - box.y0;
+                        if (w > 0.0f && h > 0.0f) {
+                            pdf_obj* userUnitObj = pdf_dict_gets(m_ctx, pageObj, "UserUnit");
+                            if (userUnitObj) {
+                                const float userUnit = pdf_to_real(m_ctx, userUnitObj);
+                                if (userUnit > 0.0f) {
+                                    w *= userUnit;
+                                    h *= userUnit;
+                                }
+                            }
+                            pdf_obj* rotObj = pdf_dict_get_inheritable(m_ctx, pageObj, PDF_NAME(Rotate));
+                            if (rotObj) {
+                                const int rot = ((pdf_to_int(m_ctx, rotObj) % 360) + 360) % 360;
+                                if (rot == 90 || rot == 270) {
+                                    std::swap(w, h);
+                                }
+                            }
+                            sizes[i] = QSizeF(w, h);
+                            ok = true;
+                        }
+                    }
+                }
+            }
+            fz_catch(m_ctx) {
+                ok = false;
+            }
+        }
+
+        if (!ok) {
+            fz_rect bounds = fz_empty_rect;
+            fz_try(m_ctx) {
+                fz_page* page = fz_load_page(m_ctx, m_doc, i);
+                bounds = fz_bound_page(m_ctx, page);
+                fz_drop_page(m_ctx, page);
+            }
+            fz_catch(m_ctx) {
+                bounds = fz_empty_rect;
+            }
+            if (!fz_is_empty_rect(bounds)) {
+                sizes[i] = QSizeF(bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
+            }
+        }
+    }
+
+    return sizes;
 }
 
 // ============================================================================
@@ -587,9 +713,14 @@ QImage MuPdfProvider::renderPageRegionToImage(int pageIndex, qreal dpi,
 
 void MuPdfProvider::trimStore() const
 {
+    trimStoreToPercent(0u);
+}
+
+void MuPdfProvider::trimStoreToPercent(unsigned int percent) const
+{
     QMutexLocker locker(&m_mutex);
     if (m_ctx) {
-        fz_shrink_store(m_ctx, 0);
+        fz_shrink_store(m_ctx, percent > 100u ? 100u : percent);
         if (m_regionCache && m_regionCache->list
             && m_regionCache->allocator.bytes() > m_regionCacheLimit) {
             m_regionCache->rejectedPage = m_regionCache->pageIndex;
@@ -602,34 +733,28 @@ void MuPdfProvider::trimStore() const
 // Image Region Detection (for dark-mode inversion masking)
 // ============================================================================
 
-// Minimal fz_device that records bounding boxes of raster images.
+// Minimal fz_device that records bounding boxes of raster images in PDF points.
 // All other callbacks (text, paths, shading) are left as defaults (no-ops).
 
 struct ImageCollector {
     fz_device super;            // must be first member
-    QVector<QRect>* rects;
+    QVector<MuPdfProvider::ImageRectPt>* rects;
 };
 
 static void img_collect_fill_image(fz_context*, fz_device* dev_,
     fz_image*, fz_matrix ctm, float, fz_color_params)
 {
     auto* dev = reinterpret_cast<ImageCollector*>(dev_);
-    fz_rect r = fz_transform_rect(fz_unit_rect, ctm);
-    dev->rects->append(QRect(
-        static_cast<int>(r.x0), static_cast<int>(r.y0),
-        static_cast<int>(r.x1 - r.x0 + 0.5f),
-        static_cast<int>(r.y1 - r.y0 + 0.5f)));
+    const fz_rect r = fz_transform_rect(fz_unit_rect, ctm);
+    dev->rects->append({r.x0, r.y0, r.x1, r.y1});
 }
 
 static void img_collect_fill_image_mask(fz_context*, fz_device* dev_,
     fz_image*, fz_matrix ctm, fz_colorspace*, const float*, float, fz_color_params)
 {
     auto* dev = reinterpret_cast<ImageCollector*>(dev_);
-    fz_rect r = fz_transform_rect(fz_unit_rect, ctm);
-    dev->rects->append(QRect(
-        static_cast<int>(r.x0), static_cast<int>(r.y0),
-        static_cast<int>(r.x1 - r.x0 + 0.5f),
-        static_cast<int>(r.y1 - r.y0 + 0.5f)));
+    const fz_rect r = fz_transform_rect(fz_unit_rect, ctm);
+    dev->rects->append({r.x0, r.y0, r.x1, r.y1});
 }
 
 QVector<QRect> MuPdfProvider::imageRegions(int pageIndex, qreal dpi) const
@@ -640,14 +765,35 @@ QVector<QRect> MuPdfProvider::imageRegions(int pageIndex, qreal dpi) const
     if (!isValid() || pageIndex < 0 || pageIndex >= m_pageCount)
         return result;
 
-    float scale = dpi / 72.0f;
-    fz_matrix ctm = fz_scale(scale, scale);
+    const float scale = static_cast<float>(dpi / 72.0);
+    auto scaleCached = [&result, scale](const QVector<ImageRectPt>& ptRects) {
+        result.reserve(ptRects.size());
+        for (const ImageRectPt& pt : ptRects) {
+            const float x0 = pt.x0 * scale;
+            const float y0 = pt.y0 * scale;
+            const float x1 = pt.x1 * scale;
+            const float y1 = pt.y1 * scale;
+            result.append(QRect(
+                static_cast<int>(x0), static_cast<int>(y0),
+                static_cast<int>(x1 - x0 + 0.5f),
+                static_cast<int>(y1 - y0 + 0.5f)));
+        }
+    };
+
+    auto cachedIt = m_imageRegionsCache.constFind(pageIndex);
+    if (cachedIt != m_imageRegionsCache.constEnd()) {
+        scaleCached(cachedIt.value());
+        return result;
+    }
+
+    QVector<ImageRectPt> collectedPt;
     fz_page* page = nullptr;
 
     // fz_new_derived_device macro internally references a bare 'ctx' variable
     fz_context* ctx = m_ctx;
 
     fz_device* dev = nullptr;
+    bool succeeded = false;
 
     fz_var(page);
     fz_var(dev);
@@ -657,19 +803,20 @@ QVector<QRect> MuPdfProvider::imageRegions(int pageIndex, qreal dpi) const
             && m_regionCache->pageIndex == pageIndex;
         if (!cached) page = fz_load_page(ctx, m_doc, pageIndex);
 
-        // Create a lightweight device that only records image positions
+        // Create a lightweight device that only records image positions in PDF points
         ImageCollector* collector =
             fz_new_derived_device(ctx, ImageCollector);
         collector->super.fill_image      = img_collect_fill_image;
         collector->super.fill_image_mask = img_collect_fill_image_mask;
-        collector->rects = &result;
+        collector->rects = &collectedPt;
 
         dev = &collector->super;
         if (cached)
-            fz_run_display_list(ctx, m_regionCache->list, dev, ctm, fz_infinite_rect, nullptr);
+            fz_run_display_list(ctx, m_regionCache->list, dev, fz_identity, fz_infinite_rect, nullptr);
         else
-            fz_run_page(ctx, page, dev, ctm, nullptr);
+            fz_run_page(ctx, page, dev, fz_identity, nullptr);
         fz_close_device(ctx, dev);
+        succeeded = true;
     }
     fz_always(ctx) {
         if (dev) fz_drop_device(ctx, dev);
@@ -678,7 +825,18 @@ QVector<QRect> MuPdfProvider::imageRegions(int pageIndex, qreal dpi) const
     fz_catch(ctx) {
         qWarning() << "MuPdfProvider: imageRegions failed for page" << pageIndex
                    << "-" << fz_caught_message(ctx);
-        result.clear();
+        collectedPt.clear();
+        succeeded = false;
+    }
+
+    if (succeeded) {
+        if (static_cast<int>(m_imageRegionsOrder.size()) >= kMaxCachedImageRegionPages) {
+            m_imageRegionsCache.remove(m_imageRegionsOrder.front());
+            m_imageRegionsOrder.pop_front();
+        }
+        m_imageRegionsCache.insert(pageIndex, collectedPt);
+        m_imageRegionsOrder.push_back(pageIndex);
+        scaleCached(collectedPt);
     }
 
     return result;

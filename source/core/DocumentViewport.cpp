@@ -6,6 +6,7 @@
 
 #include "DocumentViewport.h"
 #include "DarkModeUtils.h"
+#include "MemoryBudget.h"
 #include "PanFrameGeometry.h"
 #include "ObjectConstraints.h"      // Page containment for inserted objects
 #include "TouchGestureHandler.h"
@@ -31,6 +32,7 @@
 #include <QResizeEvent>
 #include <QPointer>
 #include <QThread>
+#include <QThreadPool>
 #include <QMouseEvent>
 #include <QContextMenuEvent>
 #include <QTabletEvent>
@@ -244,6 +246,8 @@ struct PdfWorkerSlot {
 };
 static std::array<PdfWorkerSlot, 2> s_pdfWorkers;
 
+static QPointer<QTimer> s_pdfStoreTrimTimer;
+
 static void ensurePdfWorkerCleanup()
 {
     // Release providers before process-static MuPDF lock handlers are destroyed.
@@ -252,8 +256,34 @@ static void ensurePdfWorkerCleanup()
     if (cleanup) return;
     cleanup = new QObject(QCoreApplication::instance());
     QObject::connect(cleanup.data(), &QObject::destroyed, [] {
+        if (s_pdfStoreTrimTimer) {
+            s_pdfStoreTrimTimer->stop();
+            delete s_pdfStoreTrimTimer.data();
+        }
         for (auto& slot : s_pdfWorkers) slot.cache.reset();
     });
+}
+
+// Release retained MuPDF decoded image/font store entries once workers have
+// been idle for a few seconds. During active panning/scrolling we keep a
+// bounded percentage of the 32 MiB store so repeated region pans do not
+// re-decompress the same embedded images/fonts on every step.
+static void schedulePdfWorkerStoreTrim()
+{
+    if (!QCoreApplication::instance()) return;
+    if (!s_pdfStoreTrimTimer) {
+        s_pdfStoreTrimTimer = new QTimer(QCoreApplication::instance());
+        s_pdfStoreTrimTimer->setSingleShot(true);
+        QObject::connect(s_pdfStoreTrimTimer.data(), &QTimer::timeout, [] {
+            for (auto& slot : s_pdfWorkers) {
+                if (!slot.busy && slot.cache && slot.cache->provider) {
+                    slot.cache->provider->trimStore();
+                }
+            }
+        });
+    }
+    constexpr int kIdleStoreTrimDelayMs = 4000;
+    s_pdfStoreTrimTimer->start(kIdleStoreTrimDelayMs);
 }
 
 static QImage renderPdfRequest(const std::shared_ptr<PdfWorkerCache>& cache,
@@ -288,7 +318,11 @@ static QImage renderPdfRequest(const std::shared_ptr<PdfWorkerCache>& cache,
         }
         if (generation == token->load()) DarkModeUtils::invertImageLightness(image, masks);
     }
-    provider->trimStore();
+    const auto& budget = MemoryBudget::hostProfile();
+    const unsigned int keepPercent = region.isEmpty()
+        ? budget.mupdfWholePageStorePercent
+        : budget.mupdfActiveStorePercent;
+    provider->trimStoreToPercent(keepPercent);
     return generation == token->load() ? image : QImage();
 }
 
@@ -600,7 +634,8 @@ void DocumentViewport::setDocument(Document* doc)
     if (hadRedo) emit redoAvailableChanged(false);
     
     // Invalidate caches for new document
-    invalidatePdfCache();
+    cancelEdgelessTileLoads();
+    invalidatePdfCache(false);
     invalidatePageLayoutCache();
     
     // Phase A: Clear text selection (refers to old document's text boxes)
@@ -1615,7 +1650,8 @@ void DocumentViewport::setZoomLevel(qreal zoom)
     // tiled regime the whole-page DPI stops moving with the zoom (it is pinned
     // at the cap), so only the tiles -- keyed on the uncapped DPI -- go stale.
     if (!qFuzzyCompare(oldDpi, newDpi) || wasTiled != isTiled) {
-        invalidatePdfCache();
+        captureVisiblePdfFallbacks();
+        invalidatePdfCache(true);
     } else if (wasTiled && isTiled) {
         invalidatePdfTileCache();
     }
@@ -5347,8 +5383,10 @@ void DocumentViewport::endZoomGesture()
     m_zoomLevel = finalZoom;
     m_panOffset = newPan;
     
-    // Invalidate PDF cache (DPI changed)
-    invalidatePdfCache();
+    // Invalidate PDF cache (DPI changed), retaining visible cross-DPI fallback
+    // so zooming does not flash blank white paper before the sharp DPI arrives.
+    captureVisiblePdfFallbacks();
+    invalidatePdfCache(true);
     
     // Clamp and emit signals
     clampPanOffset();
@@ -5956,6 +5994,9 @@ void DocumentViewport::releasePdfRenderSlot()
     m_pdfRenderRegion = QRectF();
     m_pdfRenderSpeculative = false;
     m_pdfRenderObsolete.reset();
+    if (s_pdfActiveRenders == 0) {
+        schedulePdfWorkerStoreTrim();
+    }
     wakePdfRenderWaiters();
 }
 
@@ -6135,8 +6176,9 @@ bool DocumentViewport::makePdfPageCacheRoom(qint64 bytes, bool speculative, bool
     for (int i : protectedEntries) required += pdfPixmapBytes(m_pdfCache[i].pixmap);
     // Speculation has a byte ceiling. Visible demand retains the pre-existing
     // per-render/count limits rather than leaving a second large page blank.
+    const qint64 pageBudget = MemoryBudget::hostProfile().pdfPageBudgetBytes;
     return pdfCacheRoom(m_pdfCache, protectedEntries, m_pdfCacheCapacity,
-                         speculative ? kPdfPageBudgetBytes : qMax(kPdfPageBudgetBytes, required), bytes, commit);
+                         speculative ? pageBudget : qMax(pageBudget, required), bytes, commit);
 }
 
 bool DocumentViewport::makePdfTileCacheRoom(qint64 bytes, bool speculative, bool commit,
@@ -6166,8 +6208,9 @@ bool DocumentViewport::makePdfTileCacheRoom(qint64 bytes, bool speculative, bool
     }
     qint64 required = bytes;
     for (int i : protectedEntries) required += pdfPixmapBytes(m_pdfTileCache[i].pixmap);
+    const qint64 tileBudget = MemoryBudget::hostProfile().pdfTileBudgetBytes;
     return pdfCacheRoom(m_pdfTileCache, protectedEntries, m_pdfTileCacheCapacity,
-                         speculative ? qint64(kPdfTileBudgetBytes) : qMax(qint64(kPdfTileBudgetBytes), required),
+                         speculative ? tileBudget : qMax(tileBudget, required),
                          bytes, commit);
 }
 
@@ -6396,6 +6439,7 @@ void DocumentViewport::doAsyncPdfPreload()
             m_pdfCache.append(entry);
             m_cachedDpi = dpi;
             locker.unlock();
+            dropFallbackPdfPage(sourceId, pdfPageNum);
 
             // Off-screen preloads do not alter the current frame. Qt coalesces
             // visible page regions from multiple callbacks into one update.
@@ -6420,6 +6464,7 @@ void DocumentViewport::doAsyncPdfPreload()
 
 void DocumentViewport::cancelAndWaitForBackgroundThreads()
 {
+    cancelEdgelessTileLoads();
     if (m_pdfPreloadTimer)
         m_pdfPreloadTimer->stop();
     withdrawPdfRenderDemand();
@@ -6444,9 +6489,12 @@ void DocumentViewport::cancelAndWaitForBackgroundThreads()
     m_pdfTilesInFlight.clear();
 }
 
-void DocumentViewport::invalidatePdfCache()
+void DocumentViewport::invalidatePdfCache(bool preserveFallback)
 {
     schedulePanFrameRefresh(true);
+    if (!preserveFallback) {
+        m_pdfFallbackPages.clear();
+    }
     m_pdfWorkerIdentity = std::make_shared<const int>(0);
     m_failedPdfRequests.clear();
     withdrawPdfRenderDemand();
@@ -6511,6 +6559,7 @@ void DocumentViewport::invalidatePdfTileCache()
 void DocumentViewport::invalidatePdfCachePage(const QString& sourceId, int pageIndex)
 {
     schedulePanFrameRefresh(true);
+    dropFallbackPdfPage(sourceId, pageIndex);
     m_pdfWorkerIdentity = std::make_shared<const int>(0);
     m_failedPdfRequests.clear();
     // Match the single-page tile invalidation rule: queued old content must
@@ -6598,9 +6647,13 @@ void DocumentViewport::updatePdfTileCacheCapacity()
     const double pxW = width() * dpr + 2.0 * kPdfTileMarginPx;
     const double pxH = height() * dpr + 2.0 * kPdfTileMarginPx;
     const double tileBytes = qMax(1.0, pxW * pxH * 4.0);   // ARGB32
-    const int byCount = visibleCount * 2 + 2;
-    const int byBudget = static_cast<int>(kPdfTileBudgetBytes / tileBytes);
-    const int newCapacity = qBound(2, qMin(byCount, byBudget), 8);
+    const int byCount = visibleCount * 4 + 4;
+    const double tileBudgetBytes = static_cast<double>(MemoryBudget::hostProfile().pdfTileBudgetBytes);
+    // Non-overlapping incremental pan strips are typically <= 50% of a full
+    // viewport tile; allow up to 16 entries while makePdfTileCacheRoom() still
+    // enforces the exact byte ceiling across actual pixmap sizes.
+    const int byBudget = qMax(2, static_cast<int>(tileBudgetBytes / qMax(1.0, tileBytes * 0.5)));
+    const int newCapacity = qBound(2, qMin(byCount, byBudget), 16);
 
     {
         QMutexLocker locker(&m_pdfTileCacheMutex);
@@ -6835,7 +6888,7 @@ void DocumentViewport::preloadStrokeCaches()
         // the smooth-pan benefit of preload.
         const qreal pageMaxDim = qMax(page->size.width(), page->size.height());
         const bool wouldBeBlurred =
-            effScale * pageMaxDim > VectorLayer::MAX_STROKE_CACHE_DIM;
+            effScale * pageMaxDim > VectorLayer::maxStrokeCacheDim();
         if (wouldBeBlurred && i >= first && i <= last) {
             continue;
         }
@@ -6899,7 +6952,7 @@ void DocumentViewport::evictDistantTiles()
         if (!keepRect.intersects(tileRect)) {
             // CR-O1: Clear selection for objects on tiles about to be evicted
             // This prevents dangling pointers in m_selectedObjects and m_hoveredObject
-            Page* tile = m_document->getTile(coord.first, coord.second);
+            Page* tile = m_document->getLoadedTile(coord.first, coord.second);
             if (tile && !tile->objects.empty()) {
                 for (const auto& obj : tile->objects) {
                     if (m_hoveredObject == obj.get()) {
@@ -6942,7 +6995,7 @@ void DocumentViewport::releaseFocusCachesBelowThreshold()
         const qreal pageMaxDim = qMax(page->size.width(), page->size.height());
         // Same predicate as `chooseRenderTier`: when this is false, no tile
         // on this page would have picked Focus tier on the next paint.
-        if (effScale * pageMaxDim <= VectorLayer::MAX_STROKE_CACHE_DIM) {
+        if (effScale * pageMaxDim <= VectorLayer::maxStrokeCacheDim()) {
             for (int i = 0; i < page->layerCount(); ++i) {
                 if (auto* layer = page->layer(i)) {
                     if (layer->hasFocusCacheAllocated()) {
@@ -6956,7 +7009,7 @@ void DocumentViewport::releaseFocusCachesBelowThreshold()
     if (m_document->isEdgeless()) {
         // Tiles all share `EDGELESS_TILE_SIZE`; check once, then sweep.
         const qreal pageMaxDim = Document::EDGELESS_TILE_SIZE;
-        if (effScale * pageMaxDim > VectorLayer::MAX_STROKE_CACHE_DIM) {
+        if (effScale * pageMaxDim > VectorLayer::maxStrokeCacheDim()) {
             return;  // Tiles still pick Focus tier; nothing to release.
         }
         for (const auto& coord : m_document->allLoadedTileCoords()) {
@@ -21252,7 +21305,7 @@ DocumentViewport::chooseRenderTier(const QSizeF& tileSize,
     const qreal effScale = m_zoomLevel * devicePixelRatioF();
     const qreal pageMaxDim = qMax(tileSize.width(), tileSize.height());
     const bool wouldBeBlurred =
-        effScale * pageMaxDim > VectorLayer::MAX_STROKE_CACHE_DIM;
+        effScale * pageMaxDim > VectorLayer::maxStrokeCacheDim();
 
     const QRectF tileBounds(QPointF(0, 0), tileSize);
     // If the cap would not kick in at the current zoom, the legacy capped
@@ -21308,13 +21361,26 @@ void DocumentViewport::renderPage(QPainter& painter, Page* page, int pageIndex)
                         // Both moving and settled paints are cache-only. A miss
                         // schedules current visible demand without a settle delay.
                         QPixmap pdfPixmap = getCachedPdfPage(page->pdfSourceId, page->pdfPageNumber, dpi);
+                        qreal drawnDpi = dpi;
+                        bool isFallback = false;
+                        if (pdfPixmap.isNull()) {
+                            pdfPixmap = lookupFallbackPdfPage(page->pdfSourceId, page->pdfPageNumber, &drawnDpi);
+                            isFallback = !pdfPixmap.isNull();
+                        }
                         
                         if (!pdfPixmap.isNull()) {
+                            const bool hadSmooth = painter.testRenderHint(QPainter::SmoothPixmapTransform);
+                            if (isFallback && !hadSmooth) {
+                                painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                            }
                             // Scale pixmap to fit page rect
                             painter.drawPixmap(pageRect.toRect(), pdfPixmap);
+                            if (isFallback && !hadSmooth) {
+                                painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+                            }
 #ifdef SPEEDYNOTE_PDF_BENCHMARK
                             if (m_pdfBenchmarkSink)
-                                m_pdfBenchmarkSink->pdfDraw(painter.worldTransform().mapRect(pageRect), dpi);
+                                m_pdfBenchmarkSink->pdfDraw(painter.worldTransform().mapRect(pageRect), drawnDpi);
 #endif
                         }
                     }
@@ -21519,24 +21585,37 @@ void DocumentViewport::renderEdgelessMode(QPainter& painter, const QRect& dirtyR
     painter.translate(-m_panOffset.x() * m_zoomLevel, -m_panOffset.y() * m_zoomLevel);
     painter.scale(m_zoomLevel, m_zoomLevel);
     
-    // ========== PASS 1: Render backgrounds for VISIBLE tiles only ==========
-    // This ensures non-blank canvas without wasting time on off-screen tiles.
-    // For 1920x1080 viewport with 1024x1024 tiles: up to 9 tiles (3x3 worst case)
-    // 
-    // Uses Page::renderBackgroundPattern() to share grid/lines logic with Page::renderBackground().
+    // ========== PASS 1: Resolve tiles once + render visible backgrounds ==========
+    // Resolving every tile coordinate once here avoids repeating O(log N)
+    // std::map lookups across Pass 2, maxLayerCount, Pass 3a, and Pass 3b.
     // Empty tile coordinates use document defaults; existing tiles use their own settings.
+    QVector<ResolvedEdgelessTile> loadedTiles;
+    loadedTiles.reserve(allTiles.size());
+    int maxLayerCount = 0;
+
     for (const auto& coord : allTiles) {
-        // CR-5: Skip tiles outside visible rect (margin tiles are for strokes only)
-        if (coord.first < minVisibleTx || coord.first > maxVisibleTx ||
-            coord.second < minVisibleTy || coord.second > maxVisibleTy) {
+        const bool isVisibleTile =
+            coord.first >= minVisibleTx && coord.first <= maxVisibleTx &&
+            coord.second >= minVisibleTy && coord.second <= maxVisibleTy;
+
+        // Non-blocking lookup in paintEvent: cold tiles on disk are decoded
+        // asynchronously on a low-priority worker thread so panning never
+        // freezes the GUI or 360Hz stylus input thread.
+        Page* tile = m_document->getLoadedTile(coord.first, coord.second);
+        if (tile) {
+            loadedTiles.append({coord, tile});
+            maxLayerCount = qMax(maxLayerCount, tile->layerCount());
+        } else if (m_document->isTileOnDisk(coord.first, coord.second)) {
+            enqueueAsyncEdgelessTileLoad(coord);
+        }
+
+        // CR-5: Skip tiles outside visible rect (margin tiles are for strokes/objects only)
+        if (!isVisibleTile) {
             continue;
         }
         
         QPointF tileOrigin(coord.first * tileSize, coord.second * tileSize);
         QRectF tileRect(tileOrigin.x(), tileOrigin.y(), tileSize, tileSize);
-        
-        // Check if tile exists - use its settings, otherwise use document defaults
-        Page* tile = m_document->getTile(coord.first, coord.second);
         
         if (tile) {
             // Existing tile: use its background settings
@@ -21569,39 +21648,31 @@ void DocumentViewport::renderEdgelessMode(QPainter& painter, const QRect& dirtyR
     
     // ========== PASS 2: Render objects with default affinity (-1) ==========
     // These render BELOW all stroke layers (e.g., background images, pasted test papers)
-    renderEdgelessObjectsWithAffinity(painter, -1, allTiles);
+    renderEdgelessObjectsWithAffinity(painter, -1, loadedTiles);
     
     // ========== PASS 3: Interleaved layer strokes and objects ==========
     // For each layer index, render strokes from all tiles, then objects with that affinity.
     // This ensures correct z-order: Layer 0 strokes → Affinity 0 objects → Layer 1 strokes → ...
-    
-    // First, determine the maximum layer count across all visible tiles
-    int maxLayerCount = 0;
-    for (const auto& coord : allTiles) {
-        Page* tile = m_document->getTile(coord.first, coord.second);
-        if (tile) {
-            maxLayerCount = qMax(maxLayerCount, tile->layerCount());
-        }
+    QSet<QString> excludeIds;
+    if (m_lassoSelection.isValid()) {
+        excludeIds = m_lassoSelection.getSelectedIds();
     }
     
     // Render layers interleaved with objects
     painter.setRenderHint(QPainter::Antialiasing, true);
     for (int layerIdx = 0; layerIdx < maxLayerCount; ++layerIdx) {
         // PASS 3a: Render this layer's strokes from all tiles
-        for (const auto& coord : allTiles) {
-            Page* tile = m_document->getTile(coord.first, coord.second);
-            if (!tile) continue;
-            
-            QPointF tileOrigin(coord.first * tileSize, coord.second * tileSize);
+        for (const auto& entry : loadedTiles) {
+            QPointF tileOrigin(entry.coord.first * tileSize, entry.coord.second * tileSize);
             
             painter.save();
             painter.translate(tileOrigin);
-            renderTileLayerStrokes(painter, tile, layerIdx, coord);
+            renderTileLayerStrokes(painter, entry.tile, layerIdx, entry.coord, &excludeIds);
             painter.restore();
         }
         
         // PASS 3b: Render objects with affinity = layerIdx
-        renderEdgelessObjectsWithAffinity(painter, layerIdx, allTiles);
+        renderEdgelessObjectsWithAffinity(painter, layerIdx, loadedTiles);
     }
     
     // Render text selection overlay (Highlighter tool) in edgeless mode.
@@ -21750,7 +21821,8 @@ void DocumentViewport::renderTileStrokes(QPainter& painter, Page* tile, Document
 
 void DocumentViewport::renderTileLayerStrokes(QPainter& painter, Page* tile,
                                               int layerIdx,
-                                              Document::TileCoord coord)
+                                              Document::TileCoord coord,
+                                              const QSet<QString>* precomputedExcludeIds)
 {
     if (!tile) return;
     if (layerIdx < 0 || layerIdx >= tile->layerCount()) return;
@@ -21760,6 +21832,11 @@ void DocumentViewport::renderTileLayerStrokes(QPainter& painter, Page* tile,
 
     QSizeF tileSize = tile->size;
     qreal dpr = devicePixelRatioF();
+
+    if (precomputedExcludeIds) {
+        dispatchTileLayer(painter, layer, layerIdx, tileSize, coord, dpr, *precomputedExcludeIds);
+        return;
+    }
 
     // CR-2B-7: Check if this layer has selected strokes that should be excluded
     QSet<QString> excludeIds;
@@ -21785,6 +21862,20 @@ void DocumentViewport::renderEdgelessObjectsWithAffinity(
     QPainter& painter, int affinity, const QVector<Document::TileCoord>& allTiles)
 {
     if (!m_document) return;
+    QVector<ResolvedEdgelessTile> loadedTiles;
+    loadedTiles.reserve(allTiles.size());
+    for (const auto& coord : allTiles) {
+        if (Page* tile = m_document->getTile(coord.first, coord.second)) {
+            loadedTiles.append({coord, tile});
+        }
+    }
+    renderEdgelessObjectsWithAffinity(painter, affinity, loadedTiles);
+}
+
+void DocumentViewport::renderEdgelessObjectsWithAffinity(
+    QPainter& painter, int affinity, const QVector<ResolvedEdgelessTile>& loadedTiles)
+{
+    if (!m_document) return;
     
     // Phase O3.5.8: Check if the tied layer is visible
     // Objects with affinity = K are tied to Layer K+1
@@ -21799,12 +21890,17 @@ void DocumentViewport::renderEdgelessObjectsWithAffinity(
     }
     // If tiedLayerIndex is out of range (no such layer), show objects by default
     
-    int tileSize = Document::EDGELESS_TILE_SIZE;
-    QRectF viewRect = visibleRect();
+    const int tileSize = Document::EDGELESS_TILE_SIZE;
+    const QRectF cullRect = visibleRect().adjusted(-200, -200, 200, 200);
+    auto zOrderLess = [](const InsertedObject* a, const InsertedObject* b) {
+        return a->zOrder < b->zOrder;
+    };
+    std::vector<InsertedObject*> sortedScratch;
     
-    // Iterate all loaded tiles and render objects with matching affinity
-    for (const auto& coord : allTiles) {
-        Page* tile = m_document->getTile(coord.first, coord.second);
+    // Iterate pre-resolved loaded tiles and render objects with matching affinity
+    for (const auto& entry : loadedTiles) {
+        const Document::TileCoord coord = entry.coord;
+        Page* tile = entry.tile;
         if (!tile) continue;
         
         // Check if this tile has objects with this affinity
@@ -21814,17 +21910,19 @@ void DocumentViewport::renderEdgelessObjectsWithAffinity(
         }
         
         // Calculate tile origin in document coordinates
-        QPointF tileOrigin(coord.first * tileSize, coord.second * tileSize);
+        const QPointF tileOrigin(coord.first * tileSize, coord.second * tileSize);
         
-        // Sort objects by zOrder within this affinity group
-        std::vector<InsertedObject*> objs = it->second;
-        std::sort(objs.begin(), objs.end(),
-                  [](InsertedObject* a, InsertedObject* b) {
-                      return a->zOrder < b->zOrder;
-                  });
+        // Avoid allocating and sorting per-frame when the group has <= 1 object
+        // or is already sorted by zOrder.
+        const std::vector<InsertedObject*>* objsPtr = &it->second;
+        if (it->second.size() > 1 && !std::is_sorted(it->second.begin(), it->second.end(), zOrderLess)) {
+            sortedScratch = it->second;
+            std::sort(sortedScratch.begin(), sortedScratch.end(), zOrderLess);
+            objsPtr = &sortedScratch;
+        }
         
         // Render each object
-        for (InsertedObject* obj : objs) {
+        for (InsertedObject* obj : *objsPtr) {
             if (!obj->visible) continue;
             
             // Phase O4.1: Skip selected objects during background snapshot capture
@@ -21837,7 +21935,7 @@ void DocumentViewport::renderEdgelessObjectsWithAffinity(
             QRectF objRect(docPos, obj->size);
             
             // Skip if object doesn't intersect visible area (with some margin)
-            if (!objRect.intersects(viewRect.adjusted(-200, -200, 200, 200))) {
+            if (!objRect.intersects(cullRect)) {
                 continue;
             }
             
@@ -21859,6 +21957,215 @@ void DocumentViewport::renderEdgelessObjectsWithAffinity(
             painter.restore();
         }
     }
+}
+
+namespace {
+QThreadPool* edgelessTileDecodePool()
+{
+    static QThreadPool pool;
+    static bool initialized = false;
+    if (!initialized) {
+        initialized = true;
+        const auto& budget = MemoryBudget::hostProfile();
+        const int maxThreads = (budget.tier == MemoryBudget::Tier::Standard)
+            ? qBound(1, QThread::idealThreadCount() / 2, 2)
+            : 1;
+        pool.setMaxThreadCount(maxThreads);
+        pool.setExpiryTimeout(10000);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 2, 0)
+        pool.setThreadPriority(QThread::LowPriority);
+#endif
+    }
+    return &pool;
+}
+} // namespace
+
+void DocumentViewport::enqueueAsyncEdgelessTileLoad(Document::TileCoord coord)
+{
+    const QPair<int, int> key(coord.first, coord.second);
+    if (m_edgelessTilesInFlight.contains(key)) {
+        return;
+    }
+    if (!m_edgelessTileQueue.contains(coord)) {
+        m_edgelessTileQueue.append(coord);
+    }
+    if (!m_edgelessTilePumpScheduled) {
+        m_edgelessTilePumpScheduled = true;
+        QMetaObject::invokeMethod(this, [this]() {
+            m_edgelessTilePumpScheduled = false;
+            pumpAsyncEdgelessTileLoads();
+        }, Qt::QueuedConnection);
+    }
+}
+
+void DocumentViewport::pumpAsyncEdgelessTileLoads()
+{
+    if (!m_document || !m_document->isEdgeless() || m_edgelessTileQueue.isEmpty()) {
+        m_edgelessTileQueue.clear();
+        return;
+    }
+
+    const int maxConcurrent = edgelessTileDecodePool()->maxThreadCount();
+    if (m_activeEdgelessTileWatchers.size() >= maxConcurrent) {
+        return;
+    }
+
+    // Prioritize tiles closest to the current viewport center so the user's
+    // focal region always finishes first.
+    const QPointF viewCenter = visibleRect().center();
+    const double tileSize = static_cast<double>(Document::EDGELESS_TILE_SIZE);
+    std::sort(m_edgelessTileQueue.begin(), m_edgelessTileQueue.end(),
+              [&viewCenter, tileSize](const Document::TileCoord& a, const Document::TileCoord& b) {
+                  const QPointF ca((a.first + 0.5) * tileSize, (a.second + 0.5) * tileSize);
+                  const QPointF cb((b.first + 0.5) * tileSize, (b.second + 0.5) * tileSize);
+                  const double da = QLineF(ca, viewCenter).length();
+                  const double db = QLineF(cb, viewCenter).length();
+                  return da < db;
+              });
+
+    while (m_activeEdgelessTileWatchers.size() < maxConcurrent && !m_edgelessTileQueue.isEmpty()) {
+        const Document::TileCoord coord = m_edgelessTileQueue.takeFirst();
+        const QPair<int, int> key(coord.first, coord.second);
+        if (m_edgelessTilesInFlight.contains(key) || !m_document->isTileOnDisk(coord.first, coord.second)) {
+            continue;
+        }
+
+        const Document::TileLoadJob job = m_document->makeTileLoadJob(coord);
+        const quint64 generation = m_edgelessTileGeneration->load();
+        const auto generationToken = m_edgelessTileGeneration;
+
+        auto* watcher = new QFutureWatcher<Document::DecodedTileResult>(this);
+        m_activeEdgelessTileWatchers.append(watcher);
+        m_edgelessTilesInFlight.insert(key);
+
+        connect(watcher, &QFutureWatcher<Document::DecodedTileResult>::finished, this,
+                [this, watcher, key, coord, generation, generationToken]() {
+            m_activeEdgelessTileWatchers.removeOne(watcher);
+            m_edgelessTilesInFlight.remove(key);
+
+            const bool wasCancelled = watcher->isCanceled();
+            Document::DecodedTileResult result;
+            if (!wasCancelled) {
+                result = watcher->result();
+            }
+            delete watcher;
+
+            if (!wasCancelled && generation == generationToken->load()
+                && m_document && m_document->isEdgeless()) {
+                Page* installed = m_document->installDecodedTile(std::move(result));
+                if (installed) {
+                    schedulePanFrameRefresh(true);
+                    const int tilePx = Document::EDGELESS_TILE_SIZE;
+                    const int margin = qMax(EDGELESS_STROKE_MARGIN, m_document->maxObjectExtent());
+                    const QRectF tileDocRect(
+                        coord.first * tilePx - margin,
+                        coord.second * tilePx - margin,
+                        tilePx + 2 * margin,
+                        tilePx + 2 * margin);
+                    const QRectF vpRect(
+                        documentToViewport(tileDocRect.topLeft()),
+                        documentToViewport(tileDocRect.bottomRight()));
+                    const QRect dirty = vpRect.toAlignedRect().intersected(rect());
+                    if (!dirty.isEmpty()) {
+                        update(dirty);
+                    }
+                }
+            }
+
+            pumpAsyncEdgelessTileLoads();
+        });
+
+        QFuture<Document::DecodedTileResult> future = QtConcurrent::run(
+            edgelessTileDecodePool(),
+            [job, generation, generationToken]() -> Document::DecodedTileResult {
+                if (generation != generationToken->load()) {
+                    return {};
+                }
+                return Document::decodeTileFromDiskAsync(job);
+            });
+        watcher->setFuture(future);
+    }
+}
+
+void DocumentViewport::cancelEdgelessTileLoads()
+{
+    ++(*m_edgelessTileGeneration);
+    m_edgelessTileQueue.clear();
+    m_edgelessTilePumpScheduled = false;
+    for (QFutureWatcher<Document::DecodedTileResult>* watcher : m_activeEdgelessTileWatchers) {
+        watcher->cancel();
+        watcher->waitForFinished();
+        delete watcher;
+    }
+    m_activeEdgelessTileWatchers.clear();
+    m_edgelessTilesInFlight.clear();
+}
+
+void DocumentViewport::captureVisiblePdfFallbacks()
+{
+    if (!m_document || m_document->isEdgeless()) {
+        return;
+    }
+    const QVector<int> visible = visiblePages();
+    if (visible.isEmpty()) {
+        return;
+    }
+    QMutexLocker locker(&m_pdfCacheMutex);
+    QVector<PdfCacheEntry> updated;
+    updated.reserve(qMin(3, int(visible.size())));
+    for (int pageIdx : visible) {
+        if (updated.size() >= 3) break;
+        if (!m_document->isPageLoaded(pageIdx)) continue;
+        const Page* page = m_document->page(pageIdx);
+        if (!page || page->backgroundType != Page::BackgroundType::PDF || page->pdfPageNumber < 0) {
+            continue;
+        }
+        // Prefer the highest-DPI whole-page entry currently in m_pdfCache for this page.
+        const PdfCacheEntry* best = nullptr;
+        for (const PdfCacheEntry& entry : m_pdfCache) {
+            if (entry.sourceId == page->pdfSourceId && entry.pageIndex == page->pdfPageNumber
+                && !entry.pixmap.isNull()) {
+                if (!best || entry.dpi > best->dpi) {
+                    best = &entry;
+                }
+            }
+        }
+        if (best) {
+            updated.append(*best);
+            continue;
+        }
+        // If already in tiled mode, carry forward an existing fallback for this visible page.
+        for (const PdfCacheEntry& prev : m_pdfFallbackPages) {
+            if (prev.sourceId == page->pdfSourceId && prev.pageIndex == page->pdfPageNumber
+                && !prev.pixmap.isNull()) {
+                updated.append(prev);
+                break;
+            }
+        }
+    }
+    m_pdfFallbackPages = std::move(updated);
+}
+
+QPixmap DocumentViewport::lookupFallbackPdfPage(const QString& sourceId, int pageIndex,
+                                                qreal* outDpi) const
+{
+    for (const PdfCacheEntry& entry : m_pdfFallbackPages) {
+        if (entry.sourceId == sourceId && entry.pageIndex == pageIndex && !entry.pixmap.isNull()) {
+            if (outDpi) *outDpi = entry.dpi;
+            return entry.pixmap;
+        }
+    }
+    return QPixmap();
+}
+
+void DocumentViewport::dropFallbackPdfPage(const QString& sourceId, int pageIndex)
+{
+    m_pdfFallbackPages.erase(
+        std::remove_if(m_pdfFallbackPages.begin(), m_pdfFallbackPages.end(),
+                       [&sourceId, pageIndex](const PdfCacheEntry& entry) {
+                           return entry.sourceId == sourceId && entry.pageIndex == pageIndex;
+                       }),
+        m_pdfFallbackPages.end());
 }
 
 void DocumentViewport::drawTileBoundaries(QPainter& painter, QRectF viewRect)
@@ -22026,7 +22333,23 @@ void DocumentViewport::refreshPdfTiledMode()
         (m_pdfTiledActive ? kPdfWholePageExitFactor : 1.0);
     const bool safetyExceeded = worstPixels > pixelBudget;
 
-    m_pdfTiledActive = clarityExceeded || safetyExceeded;
+    // Budget-hardware overscan trigger: on small-screen / budget devices,
+    // zooming in past 1.5x can make a whole page 6x-12x larger than the visible
+    // viewport well below 300 DPI. Switching to tiled mode early avoids
+    // rasterising millions of off-screen pixels.
+    bool overscanExceeded = false;
+    if (m_zoomLevel > 1.5 && width() > 0 && height() > 0) {
+        const qreal dpr = devicePixelRatioF();
+        const double viewportPixels = qMax(1.0, double(width()) * dpr * double(height()) * dpr);
+        const auto& budget = MemoryBudget::hostProfile();
+        const double baseRatio = (budget.tier == MemoryBudget::Tier::Standard) ? 12.0 : 6.0;
+        const double ratioLimit = baseRatio * (m_pdfTiledActive ? 0.75 : 1.0);
+        constexpr double kMinOverscanWholePagePixels = 4.0 * 1024.0 * 1024.0;
+        overscanExceeded = (worstPixels > kMinOverscanWholePagePixels)
+            && (worstPixels > viewportPixels * ratioLimit);
+    }
+
+    m_pdfTiledActive = clarityExceeded || safetyExceeded || overscanExceeded;
 }
 
 QSizeF DocumentViewport::pdfPageSizePt(const Page* page) const
@@ -22196,6 +22519,27 @@ void DocumentViewport::drawCachedPdfTiles(QPainter& painter, const Page* page, i
         lookupCachedPdfTiles(page->pdfSourceId, page->pdfPageNumber, tileDpi,
             visibleRect().translated(-pagePosition(pageIndex)).intersected(pageRect));
 
+    const QRectF vis = visibleRect().translated(-pagePosition(pageIndex)).intersected(pageRect);
+    const bool hasMissing = !vis.isEmpty() && !uncoveredPdfRegion(tiles, vis).isEmpty();
+
+    // Draw cross-DPI whole-page fallback underneath when exact-DPI tiles have
+    // uncovered gaps (e.g. just crossed into tiled mode or changed zoom), so
+    // the user sees a crisp scaled preview instead of blank paper.
+    if (hasMissing) {
+        qreal fallbackDpi = 0.0;
+        const QPixmap fallback = lookupFallbackPdfPage(page->pdfSourceId, page->pdfPageNumber, &fallbackDpi);
+        if (!fallback.isNull()) {
+            const bool hadSmooth = painter.testRenderHint(QPainter::SmoothPixmapTransform);
+            if (!hadSmooth) painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            painter.drawPixmap(pageRect.toRect(), fallback);
+            if (!hadSmooth) painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+#ifdef SPEEDYNOTE_PDF_BENCHMARK
+            if (m_pdfBenchmarkSink)
+                m_pdfBenchmarkSink->pdfDraw(painter.worldTransform().mapRect(vis), fallbackDpi);
+#endif
+        }
+    }
+
     const qreal edgeGuard = 1.0 / (m_zoomLevel * painter.device()->devicePixelRatioF());
     QRectF painted = visibleRect().translated(-pagePosition(pageIndex))
         .adjusted(-edgeGuard, -edgeGuard, edgeGuard, edgeGuard).intersected(pageRect);
@@ -22235,9 +22579,8 @@ void DocumentViewport::drawCachedPdfTiles(QPainter& painter, const Page* page, i
     // is the demand scheduler. It is normally triggered by scroll/zoom, but a
     // page can arrive in tiled mode without either (a high-zoom open or relayout).
     // The request coalesces with other demand and never restarts a busy timer.
-    const QRectF vis = visibleRect().translated(-pagePosition(pageIndex)).intersected(pageRect);
-    if (!vis.isEmpty()) {
-        if (!uncoveredPdfRegion(tiles, vis).isEmpty()) preloadPdfCache();
+    if (hasMissing) {
+        preloadPdfCache();
     }
 }
 
@@ -22351,12 +22694,40 @@ void DocumentViewport::doAsyncPdfTilePreload()
 
         const QVector<QRectF> missing = missingPdfRegions(page, vis);
         if (missing.isEmpty()) continue;
-        // Keep regions screen-sized. Rendering many tiny uncovered fragments
-        // can consume every slot with indispensable partial visible coverage.
-        // Union coverage above still avoids re-rendering a view covered by two
-        // existing regions; each new request remains within the old DPI bound.
-        const PdfTileGeometry::TileRegion region = pdfTileRegionForRect(
-            page, pageIdx, demand.bounds);
+
+        // When panning exposes a modest uncovered edge strip (<= 65% of vis)
+        // and the tile cache has enough slots to hold incremental strips,
+        // rasterise only the snapped missing strip + directional lead margin
+        // instead of re-rasterising the 65-85% already covered by cached tiles.
+        PdfTileGeometry::TileRegion region;
+        if (m_pdfTileCacheCapacity > 2) {
+            QRectF missingUnion = missing.first();
+            for (int mi = 1; mi < missing.size(); ++mi) {
+                missingUnion = missingUnion.united(missing[mi]);
+            }
+            PdfTileGeometry::Params params;
+            params.deviceScale = m_zoomLevel * devicePixelRatioF();
+            params.quantumUnits = kPdfTileQuantumUnits;
+            params.marginPx = kPdfTileMarginPx;
+            region = PdfTileGeometry::computeMissingStripRegion(
+                page->size.width(), page->size.height(),
+                vis.x(), vis.y(), vis.width(), vis.height(),
+                missingUnion.x(), missingUnion.y(), missingUnion.width(), missingUnion.height(),
+                m_pdfReadDirection.x(), m_pdfReadDirection.y(), params);
+            if (region.valid) {
+                const QSizeF ptSize = pdfPageSizePt(page);
+                if (ptSize.width() > 0.0 && ptSize.height() > 0.0) {
+                    const double xPtPerUnit = ptSize.width()  / page->size.width();
+                    const double yPtPerUnit = ptSize.height() / page->size.height();
+                    region.xPt = region.xUnits * xPtPerUnit;
+                    region.yPt = region.yUnits * yPtPerUnit;
+                    region.wPt = region.wUnits * xPtPerUnit;
+                    region.hPt = region.hUnits * yPtPerUnit;
+                }
+            }
+        } else {
+            region = pdfTileRegionForRect(page, pageIdx, demand.bounds);
+        }
         if (!region.valid) {
             continue;
         }

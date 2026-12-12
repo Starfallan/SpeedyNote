@@ -14,11 +14,13 @@
 // ============================================================================
 
 #include <QObject>
+#include <QImage>
 #include <QPixmap>
 #include <QSet>
 #include <QMutex>
 #include <QFuture>
 #include <QFutureWatcher>
+#include <QThreadPool>
 #include <QColor>
 
 #include "../strokes/VectorStroke.h"
@@ -132,9 +134,8 @@ private:
         // Stroke layers (deep copied)
         QVector<LayerSnapshot> layers;
         
-        // Pre-rendered objects layer (rendered on main thread)
-        // Objects may contain QPixmap data that isn't safe to copy across threads
-        QPixmap objectsLayer;
+        // Pre-rendered objects layer (rendered on main thread into a thread-safe QImage)
+        QImage objectsLayer;
         bool hasObjects = false;
         
         // Validity flag
@@ -166,7 +167,7 @@ private:
      * @param snapshot The thread-safe page snapshot.
      * @return The rendered thumbnail, or null pixmap on failure.
      */
-    static QPixmap renderFromSnapshot(const ThumbnailSnapshot& snapshot);
+    static QImage renderFromSnapshot(const ThumbnailSnapshot& snapshot);
     
     /**
      * @brief Lightweight request stored in the pending queue.
@@ -196,8 +197,13 @@ private:
     
     static constexpr int MAX_PENDING_REQUESTS = 8;
     
-    // Future watchers for active renders
-    QList<QFutureWatcher<QPair<int, QPixmap>>*> m_activeWatchers;
+    // Future watchers for active renders (worker returns thread-safe QImage;
+    // GUI thread converts to QPixmap in onRenderFinished()).
+    QList<QFutureWatcher<QPair<int, QImage>>*> m_activeWatchers;
+
+    // Dedicated bounded low-priority pool so thumbnail MuPDF contexts stay
+    // capped (1-2 threads) and never starve main-viewport PDF renders or stylus input.
+    QThreadPool m_threadPool;
     
     // Mutex for thread safety
     mutable QMutex m_mutex;

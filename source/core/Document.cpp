@@ -6,6 +6,7 @@
 
 #include "Document.h"
 #include "../objects/ImageObject.h"
+#include <QHash>
 #include "../objects/OcrTextObject.h"
 #include "../objects/LinkObject.h"
 #include "../pdf/PdfMaterializer.h"
@@ -1638,60 +1639,70 @@ void Document::setPageSize(int index, const QSizeF& size)
 
 bool Document::loadPageFromDisk(int index) const
 {
-    if (m_bundlePath.isEmpty()) {
-        return false;
-    }
-    
     if (index < 0 || index >= m_pageOrder.size()) {
         return false;
     }
-    
+
     QString uuid = m_pageOrder[index];
+
+    auto synthesizePristinePdfPage = [&]() -> bool {
+        auto pdfIt = m_pagePdfIndex.find(uuid);
+        if (pdfIt == m_pagePdfIndex.end()) {
+            return false;
+        }
+        // Synthesize pristine PDF page from manifest/document metadata
+        auto page = std::make_unique<Page>();
+        page->uuid = uuid;
+        page->pageIndex = index;
+        page->backgroundType = Page::BackgroundType::PDF;
+        page->pdfPageNumber = pdfIt->second;
+        // Resolve the page's PDF source (empty = primary).
+        auto srcIt = m_pagePdfSource.find(uuid);
+        const QString pageSourceId = (srcIt != m_pagePdfSource.end()) ? srcIt->second : QString();
+        page->pdfSourceId = pageSourceId;
+
+        // Get size from metadata
+        auto sizeIt = m_pageMetadata.find(uuid);
+        if (sizeIt != m_pageMetadata.end()) {
+            page->size = sizeIt->second;
+        } else {
+            // Fallback to PDF page size if available (from the page's own source).
+            // Bounds-check against the provider using the resolved (mini-PDF) index,
+            // since bundled sources remap the original page number.
+            const int providerPage = resolveSourcePageIndex(pageSourceId, pdfIt->second);
+            if (providerPage >= 0 && providerPage < pdfPageCount(pageSourceId)) {
+                QSizeF pdfSize = pdfPageSize(pageSourceId, pdfIt->second);
+                qreal scale = 96.0 / 72.0;  // PDF points to 96 dpi
+                page->size = QSizeF(pdfSize.width() * scale, pdfSize.height() * scale);
+            }
+        }
+
+        // Apply document defaults for colors/spacing
+        page->backgroundColor = defaultBackgroundColor;
+        page->gridColor = defaultGridColor;
+        page->gridSpacing = defaultGridSpacing;
+        page->lineSpacing = defaultLineSpacing;
+
+        m_loadedPages[uuid] = std::move(page);
+
+#ifdef SPEEDYNOTE_DEBUG
+        qDebug() << "Synthesized pristine PDF page" << index << "(" << uuid.left(8) << ")";
+#endif
+        return true;
+    };
+
+    if (m_bundlePath.isEmpty()) {
+        // Fresh unsaved PDF documents also synthesize pristine pages lazily so
+        // opening a multi-hundred/thousand-page PDF never allocates every Page upfront.
+        return synthesizePristinePdfPage();
+    }
+
     QString pagePath = m_bundlePath + "/pages/" + uuid + ".json";
     
     QFile file(pagePath);
     if (!file.open(QIODevice::ReadOnly)) {
         // File doesn't exist - check if we can synthesize a pristine PDF page
-        auto pdfIt = m_pagePdfIndex.find(uuid);
-        if (pdfIt != m_pagePdfIndex.end()) {
-            // Synthesize pristine PDF page from manifest metadata
-            auto page = std::make_unique<Page>();
-            page->uuid = uuid;
-            page->pageIndex = index;
-            page->backgroundType = Page::BackgroundType::PDF;
-            page->pdfPageNumber = pdfIt->second;
-            // Resolve the page's PDF source (empty = primary).
-            auto srcIt = m_pagePdfSource.find(uuid);
-            const QString pageSourceId = (srcIt != m_pagePdfSource.end()) ? srcIt->second : QString();
-            page->pdfSourceId = pageSourceId;
-            
-            // Get size from metadata
-            auto sizeIt = m_pageMetadata.find(uuid);
-            if (sizeIt != m_pageMetadata.end()) {
-                page->size = sizeIt->second;
-            } else {
-                // Fallback to PDF page size if available (from the page's own source).
-                // Bounds-check against the provider using the resolved (mini-PDF) index,
-                // since bundled sources remap the original page number.
-                const int providerPage = resolveSourcePageIndex(pageSourceId, pdfIt->second);
-                if (providerPage >= 0 && providerPage < pdfPageCount(pageSourceId)) {
-                    QSizeF pdfSize = pdfPageSize(pageSourceId, pdfIt->second);
-                    qreal scale = 96.0 / 72.0;  // PDF points to 96 dpi
-                    page->size = QSizeF(pdfSize.width() * scale, pdfSize.height() * scale);
-                }
-            }
-            
-            // Apply document defaults for colors/spacing
-            page->backgroundColor = defaultBackgroundColor;
-            page->gridColor = defaultGridColor;
-            page->gridSpacing = defaultGridSpacing;
-            page->lineSpacing = defaultLineSpacing;
-            
-            m_loadedPages[uuid] = std::move(page);
-            
-#ifdef SPEEDYNOTE_DEBUG
-            qDebug() << "Synthesized pristine PDF page" << index << "(" << uuid.left(8) << ")";
-#endif
+        if (synthesizePristinePdfPage()) {
             return true;
         }
         
@@ -2629,13 +2640,31 @@ void Document::createPagesForPdf()
         return;
     }
     
-    // Create one page per PDF page
-    int count = pdfPageCount();
+    // Index every PDF page lazily: populate lightweight metadata (UUID, size,
+    // PDF page index) in one batched pass without allocating N full Page +
+    // VectorLayer objects upfront. Actual Page objects are synthesized on demand
+    // in loadPageFromDisk() when viewed or edited.
+    const int count = pdfPageCount();
     m_pageOrder.reserve(count);
-    
+
+    PdfProvider* provider = providerForSource(QString());
+    const QVector<QSizeF> pdfSizes = (provider && provider->isValid())
+        ? provider->allPageSizes()
+        : QVector<QSizeF>();
+    constexpr qreal kPtToPageUnits = 96.0 / 72.0;
+
     for (int i = 0; i < count; ++i) {
-        addPageForPdf(i);
+        const QString uuid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        QSizeF pageSize = defaultPageSize;
+        if (i < pdfSizes.size() && !pdfSizes[i].isEmpty()) {
+            pageSize = QSizeF(pdfSizes[i].width() * kPtToPageUnits,
+                              pdfSizes[i].height() * kPtToPageUnits);
+        }
+        m_pageOrder.append(uuid);
+        m_pageMetadata.emplace(uuid, pageSize);
+        m_pagePdfIndex.emplace(uuid, i);
     }
+    invalidateUuidCache();
     
     // Ensure at least one page
     if (m_pageOrder.isEmpty()) {
@@ -2698,6 +2727,219 @@ Document::TileCoord Document::tileCoordForPoint(QPointF docPt) const
     int tx = static_cast<int>(std::floor(docPt.x() / EDGELESS_TILE_SIZE));
     int ty = static_cast<int>(std::floor(docPt.y() / EDGELESS_TILE_SIZE));
     return {tx, ty};
+}
+
+Page* Document::getLoadedTile(int tx, int ty) const
+{
+    auto it = m_tiles.find(TileCoord(tx, ty));
+    return (it != m_tiles.end()) ? it->second.get() : nullptr;
+}
+
+bool Document::isTileOnDisk(int tx, int ty) const
+{
+    if (!m_lazyLoadEnabled || m_bundlePath.isEmpty()) {
+        return false;
+    }
+    const TileCoord coord(tx, ty);
+    return m_tileIndex.count(coord) > 0 && m_tiles.find(coord) == m_tiles.end();
+}
+
+Document::TileLoadJob Document::makeTileLoadJob(TileCoord coord) const
+{
+    TileLoadJob job;
+    job.coord = coord;
+    job.bundlePath = m_bundlePath;
+    job.checkOcrSidecar = !m_tileOcrIndexReady || (m_tileOcrIndex.count(coord) > 0);
+    job.isEdgeless = (mode == Mode::Edgeless);
+    job.edgelessLayers = m_edgelessLayers;
+    job.edgelessActiveLayerIndex = m_edgelessActiveLayerIndex;
+    job.defaultBackgroundType = defaultBackgroundType;
+    job.defaultBackgroundColor = defaultBackgroundColor;
+    job.defaultGridColor = defaultGridColor;
+    job.defaultGridSpacing = defaultGridSpacing;
+    job.defaultLineSpacing = defaultLineSpacing;
+    return job;
+}
+
+Document::DecodedTileResult Document::decodeTileFromDiskAsync(const TileLoadJob& job)
+{
+    DecodedTileResult out;
+    out.coord = job.coord;
+    if (job.bundlePath.isEmpty()) {
+        return out;
+    }
+
+    const QString tilePath = job.bundlePath + "/tiles/" +
+                             QString("%1,%2.json").arg(job.coord.first).arg(job.coord.second);
+    QFile file(tilePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        out.missingOrCorrupt = true;
+        return out;
+    }
+    const QByteArray data = file.readAll();
+    file.close();
+
+    QJsonParseError parseError;
+    const QJsonDocument jsonDoc = QJsonDocument::fromJson(data, &parseError);
+    if (parseError.error != QJsonParseError::NoError) {
+        out.missingOrCorrupt = true;
+        return out;
+    }
+
+    const QJsonObject obj = jsonDoc.object();
+    const bool isNewFormat = obj.contains("coord_x") && obj.contains("coord_y");
+    std::unique_ptr<Page> tile;
+
+    if (job.isEdgeless && isNewFormat && !job.edgelessLayers.empty()) {
+        std::map<QString, QVector<VectorStroke>> strokesByLayerId;
+        const QJsonArray tileLayersArray = obj["layers"].toArray();
+        for (const auto& val : tileLayersArray) {
+            const QJsonObject layerObj = val.toObject();
+            QString layerId = layerObj["id"].toString();
+            const QJsonArray strokesArray = layerObj["strokes"].toArray();
+            QVector<VectorStroke> strokes;
+            strokes.reserve(strokesArray.size());
+            for (const auto& strokeVal : strokesArray) {
+                strokes.append(VectorStroke::fromJson(strokeVal.toObject()));
+            }
+            strokesByLayerId.emplace(std::move(layerId), std::move(strokes));
+        }
+
+        tile = std::make_unique<Page>();
+        tile->size = QSizeF(EDGELESS_TILE_SIZE, EDGELESS_TILE_SIZE);
+        tile->backgroundType = job.defaultBackgroundType;
+        tile->backgroundColor = job.defaultBackgroundColor;
+        tile->gridColor = job.defaultGridColor;
+        tile->gridSpacing = job.defaultGridSpacing;
+        tile->lineSpacing = job.defaultLineSpacing;
+
+        tile->vectorLayers.clear();
+        tile->vectorLayers.reserve(job.edgelessLayers.size());
+        for (const auto& layerDef : job.edgelessLayers) {
+            auto layer = std::make_unique<VectorLayer>(layerDef.name);
+            layer->id = layerDef.id;
+            layer->visible = layerDef.visible;
+            layer->opacity = layerDef.opacity;
+            layer->locked = layerDef.locked;
+            auto it = strokesByLayerId.find(layerDef.id);
+            if (it != strokesByLayerId.end()) {
+                layer->setStrokesBulk(std::move(it->second));
+            }
+            tile->vectorLayers.push_back(std::move(layer));
+        }
+        tile->activeLayerIndex = job.edgelessActiveLayerIndex;
+
+        if (obj.contains("objects")) {
+            const QJsonArray objectsArray = obj["objects"].toArray();
+            tile->objects.reserve(static_cast<std::size_t>(objectsArray.size()));
+            for (const auto& val : objectsArray) {
+                if (auto object = InsertedObject::fromJson(val.toObject())) {
+                    tile->objects.push_back(std::move(object));
+                }
+            }
+            tile->rebuildAffinityMap();
+        }
+    } else {
+        tile = Page::fromJson(obj);
+        if (!tile) {
+            out.missingOrCorrupt = true;
+            return out;
+        }
+    }
+
+    // Decode all ImageObject assets to QImage off the GUI thread (QPixmap
+    // creation happens later on the GUI thread in installDecodedTile()).
+    for (const auto& object : tile->objects) {
+        if (auto* imgObj = dynamic_cast<ImageObject*>(object.get())) {
+            if (!imgObj->imagePath.isEmpty() && !imgObj->isLoaded()) {
+                const QString fullImgPath = imgObj->fullPath(job.bundlePath);
+                QImage decoded = ImageObject::decodeImageFromDisk(fullImgPath, 0);
+                if (!decoded.isNull()) {
+                    out.decodedImages.append(qMakePair(imgObj->id, std::move(decoded)));
+                }
+            }
+        }
+    }
+
+    // Parse optional OCR sidecar off the GUI thread.
+    if (job.checkOcrSidecar) {
+        const QString ocrPath = job.bundlePath + "/tiles/" +
+            QString("%1,%2.ocr.json").arg(job.coord.first).arg(job.coord.second);
+        QFile ocrFile(ocrPath);
+        if (ocrFile.exists() && ocrFile.open(QIODevice::ReadOnly)) {
+            QJsonParseError ocrErr;
+            const QJsonDocument ocrDoc = QJsonDocument::fromJson(ocrFile.readAll(), &ocrErr);
+            ocrFile.close();
+            if (ocrErr.error == QJsonParseError::NoError) {
+                const QJsonObject root = ocrDoc.object();
+                if (!root.isEmpty()) {
+                    for (const auto& val : root["blocks"].toArray())
+                        tile->ocrTextBlocks.append(OcrTextBlock::fromJson(val.toObject()));
+                    for (const auto& val : root["suppressedStrokeIds"].toArray())
+                        tile->suppressedStrokeIds.insert(val.toString());
+                    for (const auto& val : root["dismissedBlockKeys"].toArray())
+                        tile->dismissedOcrBlockKeys.insert(val.toString());
+                    tile->ocrDirty = false;
+                }
+            }
+        }
+    }
+
+    out.tileHolder = std::make_shared<std::unique_ptr<Page>>(std::move(tile));
+    out.ok = true;
+    return out;
+}
+
+Page* Document::installDecodedTile(DecodedTileResult&& result) const
+{
+    const TileCoord coord = result.coord;
+
+    // Preserve authoritative in-memory tile if the user edited/loaded it while
+    // the background decode was in flight.
+    auto existing = m_tiles.find(coord);
+    if (existing != m_tiles.end()) {
+        return existing->second.get();
+    }
+
+    std::unique_ptr<Page> tile = result.tileHolder ? std::move(*result.tileHolder) : nullptr;
+    if (!result.ok || !tile) {
+        if (result.missingOrCorrupt) {
+            m_tileIndex.erase(coord);
+        }
+        return nullptr;
+    }
+
+    // Upload decoded QImages into QPixmaps on the GUI thread.
+    if (!result.decodedImages.isEmpty()) {
+        QHash<QString, QImage> imageMap;
+        imageMap.reserve(result.decodedImages.size());
+        for (const auto& pair : result.decodedImages) {
+            imageMap.insert(pair.first, pair.second);
+        }
+        for (const auto& object : tile->objects) {
+            if (auto* imgObj = dynamic_cast<ImageObject*>(object.get())) {
+                auto it = imageMap.constFind(imgObj->id);
+                if (it != imageMap.constEnd()) {
+                    imgObj->applyDecodedImage(it.value());
+                }
+            }
+        }
+    }
+
+    for (const auto& object : tile->objects) {
+        if (!object) continue;
+        const int extent = static_cast<int>(qMax(object->size.width(), object->size.height()));
+        if (extent > m_maxObjectExtent) {
+            m_maxObjectExtent = extent;
+        }
+    }
+
+    Page* rawTilePtr = tile.get();
+    m_tiles[coord] = std::move(tile);
+    ++m_tileLoadVersion;
+    materializeOcrTextObjects(rawTilePtr);
+    refreshLinkOutlineFor(coord);
+    return rawTilePtr;
 }
 
 Page* Document::getTile(int tx, int ty) const
@@ -3644,17 +3886,19 @@ bool Document::loadTileFromDisk(TileCoord coord) const
     if (mode == Mode::Edgeless && isNewFormat && !m_edgelessLayers.empty()) {
         // New compact format: reconstruct full VectorLayers from manifest
         
-        // Build map of layerId → strokes from tile file
+        // Build map of layerId → strokes from tile file (pre-sized, move-only)
         std::map<QString, QVector<VectorStroke>> strokesByLayerId;
-        QJsonArray tileLayersArray = obj["layers"].toArray();
+        const QJsonArray tileLayersArray = obj["layers"].toArray();
         for (const auto& val : tileLayersArray) {
-            QJsonObject layerObj = val.toObject();
+            const QJsonObject layerObj = val.toObject();
             QString layerId = layerObj["id"].toString();
+            const QJsonArray strokesArray = layerObj["strokes"].toArray();
             QVector<VectorStroke> strokes;
-            for (const auto& strokeVal : layerObj["strokes"].toArray()) {
+            strokes.reserve(strokesArray.size());
+            for (const auto& strokeVal : strokesArray) {
                 strokes.append(VectorStroke::fromJson(strokeVal.toObject()));
             }
-            strokesByLayerId[layerId] = strokes;
+            strokesByLayerId.emplace(std::move(layerId), std::move(strokes));
         }
         
         // Create tile with default page settings
@@ -3668,6 +3912,7 @@ bool Document::loadTileFromDisk(TileCoord coord) const
         
         // Clear default layer and reconstruct from manifest
         tile->vectorLayers.clear();
+        tile->vectorLayers.reserve(m_edgelessLayers.size());
         for (const auto& layerDef : m_edgelessLayers) {
             auto layer = std::make_unique<VectorLayer>(layerDef.name);
             layer->id = layerDef.id;
@@ -3675,12 +3920,11 @@ bool Document::loadTileFromDisk(TileCoord coord) const
             layer->opacity = layerDef.opacity;
             layer->locked = layerDef.locked;
             
-            // Add strokes if this tile has any for this layer
+            // Bulk-move strokes if this tile has any for this layer (avoids copying
+            // every stroke and avoids per-stroke cache invalidation).
             auto it = strokesByLayerId.find(layerDef.id);
             if (it != strokesByLayerId.end()) {
-                for (const auto& stroke : it->second) {
-                    layer->addStroke(stroke);
-                }
+                layer->setStrokesBulk(std::move(it->second));
             }
             
             tile->vectorLayers.push_back(std::move(layer));
@@ -3690,7 +3934,8 @@ bool Document::loadTileFromDisk(TileCoord coord) const
         
         // Phase O1.5: Load objects from tile file
         if (obj.contains("objects")) {
-            QJsonArray objectsArray = obj["objects"].toArray();
+            const QJsonArray objectsArray = obj["objects"].toArray();
+            tile->objects.reserve(static_cast<std::size_t>(objectsArray.size()));
             for (const auto& val : objectsArray) {
                 auto object = InsertedObject::fromJson(val.toObject());
                 if (object) {
@@ -4991,6 +5236,7 @@ bool Document::saveBundle(const QString& path, bool finalize)
             QString ocrPath = path + "/tiles/" +
                 QString("%1,%2.ocr.json").arg(coord.first).arg(coord.second);
             QFile::remove(ocrPath);
+            m_tileOcrIndex.erase(coord);
         }
         m_deletedTiles.clear();
         m_dirtyTiles.clear();
@@ -5174,6 +5420,30 @@ std::unique_ptr<Document> Document::loadBundle(const QString& path)
                     doc->m_tileIndex.insert({tx, ty});
                 }
             }
+        }
+
+        // Index existing OCR sidecars once so cold tile loads skip stat() when
+        // no sidecar exists for that tile.
+        {
+            const QDir tilesDir(path + "/tiles");
+            if (tilesDir.exists()) {
+                const QStringList ocrFiles = tilesDir.entryList(
+                    QStringList() << QStringLiteral("*.ocr.json"), QDir::Files);
+                for (const QString& fileName : ocrFiles) {
+                    // Format: "{tx},{ty}.ocr.json"
+                    const QString base = fileName.left(fileName.size() - 9);
+                    const int comma = base.indexOf(QLatin1Char(','));
+                    if (comma > 0) {
+                        bool okX = false, okY = false;
+                        const int tx = base.left(comma).toInt(&okX);
+                        const int ty = base.mid(comma + 1).toInt(&okY);
+                        if (okX && okY) {
+                            doc->m_tileOcrIndex.insert({tx, ty});
+                        }
+                    }
+                }
+            }
+            doc->m_tileOcrIndexReady = true;
         }
         
         // Phase 5.6: Parse layer definitions from manifest
@@ -5850,6 +6120,7 @@ bool Document::saveTileOcr(TileCoord coord)
     if (tile->ocrTextBlocks.isEmpty() && tile->suppressedStrokeIds.isEmpty()
         && tile->dismissedOcrBlockKeys.isEmpty()) {
         QFile::remove(ocrPath);
+        m_tileOcrIndex.erase(coord);
         return true;
     }
 
@@ -5883,12 +6154,17 @@ bool Document::saveTileOcr(TileCoord coord)
     if (!file.open(QIODevice::WriteOnly))
         return false;
     file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    m_tileOcrIndex.insert(coord);
     return true;
 }
 
 bool Document::loadTileOcr(Page* tile, TileCoord coord) const
 {
     if (m_bundlePath.isEmpty() || !tile)
+        return false;
+
+    // Fast path: bundle scan confirmed no .ocr.json exists for this tile.
+    if (m_tileOcrIndexReady && m_tileOcrIndex.count(coord) == 0)
         return false;
 
     QString ocrPath = m_bundlePath + "/tiles/" +

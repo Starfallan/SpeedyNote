@@ -7,82 +7,93 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <vector>
+
+#if (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && (Q_BYTE_ORDER == Q_LITTLE_ENDIAN)
+#  define SN_DARKMODE_SSE2 1
+#  include <emmintrin.h>
+#elif (defined(__ARM_NEON) || defined(__aarch64__)) && (Q_BYTE_ORDER == Q_LITTLE_ENDIAN)
+#  define SN_DARKMODE_NEON 1
+#  include <arm_neon.h>
+#endif
 
 namespace DarkModeUtils {
 
 // ---------------------------------------------------------------------------
-// Fast integer HSL ↔ RGB helpers (avoid QColor per-pixel overhead)
+// Exact branchless HSL lightness inversion directly in RGB space
 // ---------------------------------------------------------------------------
+// In HSL:
+//   L = (max + min) / 2
+//   S = (max - min) / (1 - |2L - 1|)
+// Inverting L' = 1 - L preserves |2L' - 1| == |2L - 1|, so holding H and S
+// constant preserves delta = max - min exactly. Thus:
+//   max' = 255 - min,  min' = 255 - max
+//   shift = 255 - (max + min)
+//   (r', g', b') = (r + shift, g + shift, b + shift)
+// Every channel stays mathematically within [0, 255], so 8-bit unsigned
+// modular addition (r + uint8_t(255 - max - min)) produces the exact result
+// with zero divisions, zero quantization drift, and native SSE2/NEON SIMD.
 
-struct HSL {
-    int h;  // 0–359 (degrees), -1 for achromatic
-    int s;  // 0–255
-    int l;  // 0–255
-};
-
-static inline int minOf3(int a, int b, int c) { return std::min({a, b, c}); }
-static inline int maxOf3(int a, int b, int c) { return std::max({a, b, c}); }
-
-static HSL rgbToHsl(int r, int g, int b)
+static inline QRgb invertPixelLightnessRgb32(QRgb px) noexcept
 {
-    int cMax = maxOf3(r, g, b);
-    int cMin = minOf3(r, g, b);
-    int sum  = cMax + cMin;        // 0–510
-    int l    = (sum * 255 + 255) / 510;   // lightness 0–255
-    int delta = cMax - cMin;
-
-    if (delta == 0) {
-        return { -1, 0, l };      // achromatic
-    }
-
-    // Saturation (HSL definition)
-    int s;
-    if (sum <= 255) {
-        s = (delta * 255) / sum;
-    } else {
-        s = (delta * 255) / (510 - sum);
-    }
-
-    // Hue in 0–360
-    int h;
-    if (cMax == r) {
-        h = 60 * (g - b) / delta;
-        if (h < 0) h += 360;
-    } else if (cMax == g) {
-        h = 60 * (b - r) / delta + 120;
-    } else {
-        h = 60 * (r - g) / delta + 240;
-    }
-
-    return { h, s, l };
+    const int r = qRed(px);
+    const int g = qGreen(px);
+    const int b = qBlue(px);
+    const int cMax = (r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b);
+    const int cMin = (r < g) ? ((r < b) ? r : b) : ((g < b) ? g : b);
+    const int shift = 255 - (cMax + cMin);
+    return (px & 0xFF000000u)
+        | (static_cast<QRgb>(r + shift) << 16)
+        | (static_cast<QRgb>(g + shift) << 8)
+        | static_cast<QRgb>(b + shift);
 }
 
-static inline int hslComponent(int p, int q, int t)
+static inline void invertSpanRgb32(QRgb* scanline, int xStart, int xEnd) noexcept
 {
-    if (t < 0)   t += 360;
-    if (t >= 360) t -= 360;
-
-    if (t < 60)  return p + (q - p) * t / 60;
-    if (t < 180) return q;
-    if (t < 240) return p + (q - p) * (240 - t) / 60;
-    return p;
+    int x = xStart;
+#if defined(SN_DARKMODE_SSE2)
+    const __m128i maskFF = _mm_set1_epi32(0x000000FF);
+    const __m128i v255   = _mm_set1_epi32(0x000000FF);
+    for (; x + 4 <= xEnd; x += 4) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(scanline + x));
+        const __m128i b = _mm_and_si128(v, maskFF);
+        const __m128i g = _mm_and_si128(_mm_srli_epi32(v, 8), maskFF);
+        const __m128i r = _mm_and_si128(_mm_srli_epi32(v, 16), maskFF);
+        const __m128i cMax = _mm_max_epu8(_mm_max_epu8(r, g), b);
+        const __m128i cMin = _mm_min_epu8(_mm_min_epu8(r, g), b);
+        const __m128i shift8 = _mm_and_si128(_mm_sub_epi8(_mm_sub_epi8(v255, cMax), cMin), maskFF);
+        const __m128i shiftRGB = _mm_or_si128(
+            _mm_or_si128(shift8, _mm_slli_epi32(shift8, 8)),
+            _mm_slli_epi32(shift8, 16));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(scanline + x), _mm_add_epi8(v, shiftRGB));
+    }
+#elif defined(SN_DARKMODE_NEON)
+    const uint8x16_t v255 = vdupq_n_u8(255);
+    for (; x + 16 <= xEnd; x += 16) {
+        auto* ptr = reinterpret_cast<std::uint8_t*>(scanline + x);
+        uint8x16x4_t px = vld4q_u8(ptr);  // little-endian QRgb: [B, G, R, A]
+        const uint8x16_t cMax = vmaxq_u8(vmaxq_u8(px.val[0], px.val[1]), px.val[2]);
+        const uint8x16_t cMin = vminq_u8(vminq_u8(px.val[0], px.val[1]), px.val[2]);
+        const uint8x16_t shift = vsubq_u8(vsubq_u8(v255, cMax), cMin);
+        px.val[0] = vaddq_u8(px.val[0], shift);
+        px.val[1] = vaddq_u8(px.val[1], shift);
+        px.val[2] = vaddq_u8(px.val[2], shift);
+        vst4q_u8(ptr, px);
+    }
+#endif
+    for (; x < xEnd; ++x) {
+        scanline[x] = invertPixelLightnessRgb32(scanline[x]);
+    }
 }
 
-static void hslToRgb(const HSL& hsl, int& r, int& g, int& b)
+static inline void invertSpanArgb32(QRgb* scanline, int xStart, int xEnd) noexcept
 {
-    if (hsl.h < 0 || hsl.s == 0) {
-        r = g = b = hsl.l;
-        return;
+    for (int x = xStart; x < xEnd; ++x) {
+        const QRgb px = scanline[x];
+        if ((px & 0xFF000000u) == 0u) continue;
+        scanline[x] = invertPixelLightnessRgb32(px);
     }
-
-    int q = (hsl.l < 128)
-          ? hsl.l + (hsl.l * hsl.s + 127) / 255
-          : hsl.l + hsl.s - (hsl.l * hsl.s + 127) / 255;
-    int p = 2 * hsl.l - q;
-
-    r = std::clamp(hslComponent(p, q, hsl.h + 120), 0, 255);
-    g = std::clamp(hslComponent(p, q, hsl.h),       0, 255);
-    b = std::clamp(hslComponent(p, q, hsl.h - 120), 0, 255);
 }
 
 // ---------------------------------------------------------------------------
@@ -101,53 +112,101 @@ void invertImageLightness(QImage& image, const QVector<QRect>& imageRegions)
 
     const int w = image.width();
     const int h = image.height();
+    if (w <= 0 || h <= 0) return;
 
-    // Build a per-scanline skip mask so that pixels inside raster-image
-    // bounding boxes are left untouched.  For each row we store a sorted
-    // list of (x_start, x_end) spans.
-    // For pages without images this is empty and costs almost nothing.
-    QVector<QVector<std::pair<int,int>>> skipSpans(h);
-    for (const QRect& r : imageRegions) {
-        int y0 = std::clamp(r.top(),    0, h - 1);
-        int y1 = std::clamp(r.bottom(), 0, h - 1);
-        int x0 = std::clamp(r.left(),   0, w - 1);
-        int x1 = std::clamp(r.right(),  0, w - 1);
-        for (int y = y0; y <= y1; ++y) {
-            skipSpans[y].append({x0, x1});
+    const bool opaqueRgb32 = (image.format() == QImage::Format_RGB32);
+
+    // Fast path: no image regions to mask. Zero heap allocations and tight
+    // branchless inner loops (RGB32) that auto-vectorize cleanly.
+    if (imageRegions.isEmpty()) {
+        for (int y = 0; y < h; ++y) {
+            auto* scanline = reinterpret_cast<QRgb*>(image.scanLine(y));
+            if (opaqueRgb32) {
+                invertSpanRgb32(scanline, 0, w);
+            } else {
+                invertSpanArgb32(scanline, 0, w);
+            }
         }
+        return;
     }
 
-    // Pure HSL lightness inversion for non-image pixels.
-    // Image regions are skipped entirely (structural masking via MuPDF).
-    for (int y = 0; y < h; ++y) {
-        auto* scanline = reinterpret_cast<QRgb*>(image.scanLine(y));
-        const auto& spans = skipSpans[y];
+    // Filter and clamp image regions once against [0, w) x [0, h).
+    struct ClampedRect {
+        int x0, y0, x1, y1;  // inclusive bounds
+    };
+    std::vector<ClampedRect> rects;
+    rects.reserve(static_cast<std::size_t>(imageRegions.size()));
+    for (const QRect& r : imageRegions) {
+        if (!r.isValid()) continue;
+        if (r.right() < 0 || r.left() >= w || r.bottom() < 0 || r.top() >= h) continue;
+        rects.push_back({
+            std::clamp(r.left(),   0, w - 1),
+            std::clamp(r.top(),    0, h - 1),
+            std::clamp(r.right(),  0, w - 1),
+            std::clamp(r.bottom(), 0, h - 1)
+        });
+    }
 
-        for (int x = 0; x < w; ++x) {
-            // Skip pixels inside image regions
-            bool inImage = false;
-            for (const auto& span : spans) {
-                if (x >= span.first && x <= span.second) {
-                    inImage = true;
-                    x = span.second;
-                    break;
+    if (rects.empty()) {
+        for (int y = 0; y < h; ++y) {
+            auto* scanline = reinterpret_cast<QRgb*>(image.scanLine(y));
+            if (opaqueRgb32) {
+                invertSpanRgb32(scanline, 0, w);
+            } else {
+                invertSpanArgb32(scanline, 0, w);
+            }
+        }
+        return;
+    }
+
+    // Reuse a single tiny span buffer across scanlines instead of allocating h
+    // separate QVectors. Merge overlapping skip spans per scanline so masked
+    // regions (e.g. full-page scans) skip entire rows in O(1).
+    std::vector<std::pair<int, int>> spans;
+    spans.reserve(rects.size());
+
+    for (int y = 0; y < h; ++y) {
+        spans.clear();
+        for (const ClampedRect& r : rects) {
+            if (y >= r.y0 && y <= r.y1) {
+                spans.emplace_back(r.x0, r.x1);
+            }
+        }
+
+        auto* scanline = reinterpret_cast<QRgb*>(image.scanLine(y));
+        if (spans.empty()) {
+            if (opaqueRgb32) {
+                invertSpanRgb32(scanline, 0, w);
+            } else {
+                invertSpanArgb32(scanline, 0, w);
+            }
+            continue;
+        }
+
+        if (spans.size() > 1) {
+            std::sort(spans.begin(), spans.end());
+        }
+
+        int cursor = 0;
+        for (const auto& span : spans) {
+            if (span.first > cursor) {
+                if (opaqueRgb32) {
+                    invertSpanRgb32(scanline, cursor, span.first);
+                } else {
+                    invertSpanArgb32(scanline, cursor, span.first);
                 }
             }
-            if (inImage) continue;
-
-            QRgb px = scanline[x];
-            int a = qAlpha(px);
-            if (a == 0) continue;
-
-            int r = qRed(px);
-            int g = qGreen(px);
-            int b = qBlue(px);
-
-            HSL hsl = rgbToHsl(r, g, b);
-            hsl.l = 255 - hsl.l;
-            hslToRgb(hsl, r, g, b);
-
-            scanline[x] = qRgba(r, g, b, a);
+            if (span.second + 1 > cursor) {
+                cursor = span.second + 1;
+            }
+            if (cursor >= w) break;
+        }
+        if (cursor < w) {
+            if (opaqueRgb32) {
+                invertSpanRgb32(scanline, cursor, w);
+            } else {
+                invertSpanArgb32(scanline, cursor, w);
+            }
         }
     }
 }

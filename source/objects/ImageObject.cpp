@@ -5,6 +5,7 @@
 // ============================================================================
 
 #include "ImageObject.h"
+#include "../core/MemoryBudget.h"
 #include <QFileInfo>
 #include <QDir>
 #include <QCryptographicHash>
@@ -125,7 +126,7 @@ void ImageObject::render(QPainter& painter, qreal zoom) const
     const QSize desiredPixels(
         qMax(1, qRound(QLineF(mappedOrigin, mappedX).length())),
         qMax(1, qRound(QLineF(mappedOrigin, mappedY).length())));
-    constexpr int MAX_DISPLAY_CACHE_DIMENSION = 4096;
+    const int maxDisplayCacheDim = MemoryBudget::hostProfile().maxStrokeCacheDim;
     const qint64 desiredCacheBytes =
         static_cast<qint64>(desiredPixels.width()) * desiredPixels.height() * 4;
     const qint64 perImageCacheBudget =
@@ -133,8 +134,8 @@ void ImageObject::render(QPainter& painter, qreal zoom) const
     QPixmap displayPixmap;
     if (desiredPixels.width() < cachedPixmap.width()
         && desiredPixels.height() < cachedPixmap.height()
-        && desiredPixels.width() <= MAX_DISPLAY_CACHE_DIMENSION
-        && desiredPixels.height() <= MAX_DISPLAY_CACHE_DIMENSION
+        && desiredPixels.width() <= maxDisplayCacheDim
+        && desiredPixels.height() <= maxDisplayCacheDim
         && desiredCacheBytes <= perImageCacheBudget) {
         const QString cacheKey = QStringLiteral("speedynote-image-%1-%2-%3x%4")
             .arg(id)
@@ -261,21 +262,29 @@ void ImageObject::loadFromJson(const QJsonObject& obj)
     // Note: If no embedded data, caller should call loadImage() with the appropriate base path
 }
 
-bool ImageObject::loadImage(const QString& basePath)
+QImage ImageObject::decodeImageFromDisk(const QString& fullFilePath, int maxDecodeDim)
 {
-    if (imagePath.isEmpty()) {
-        return false;
+    if (fullFilePath.isEmpty()) {
+        return QImage();
     }
-    
-    QString path = fullPath(basePath);
-    
-    // Try to load the image
-    QImage image(path);
+    QImageReader reader(fullFilePath);
+    reader.setAutoTransform(true);
+    if (maxDecodeDim > 0) {
+        const QSize srcSize = reader.size();
+        if (srcSize.isValid() && (srcSize.width() > maxDecodeDim || srcSize.height() > maxDecodeDim)) {
+            reader.setScaledSize(srcSize.scaled(maxDecodeDim, maxDecodeDim, Qt::KeepAspectRatio));
+        }
+    }
+    return reader.read();
+}
+
+bool ImageObject::applyDecodedImage(const QImage& image)
+{
     if (image.isNull()) {
         return false;
     }
-    
-    // Convert to pixmap and cache
+
+    // Convert to pixmap and cache (GUI-thread only)
     cachedPixmap = QPixmap::fromImage(image);
     clearDisplayCache();
     m_encodedAssetData.clear();
@@ -285,16 +294,27 @@ bool ImageObject::loadImage(const QString& basePath)
 
     // Update aspect ratio if this is the first load
     if (originalAspectRatio <= 0.0 && !cachedPixmap.isNull() && cachedPixmap.height() > 0) {
-        originalAspectRatio = static_cast<qreal>(cachedPixmap.width()) / 
+        originalAspectRatio = static_cast<qreal>(cachedPixmap.width()) /
                               static_cast<qreal>(cachedPixmap.height());
     }
-    
+
     // Update size if not set
     if (size.isEmpty() && !cachedPixmap.isNull()) {
         size = cachedPixmap.size();
     }
-    
+
     return true;
+}
+
+bool ImageObject::loadImage(const QString& basePath)
+{
+    if (imagePath.isEmpty()) {
+        return false;
+    }
+
+    const QString path = fullPath(basePath);
+    const QImage image = decodeImageFromDisk(path, 0);
+    return applyDecodedImage(image);
 }
 
 void ImageObject::setPixmap(const QPixmap& pixmap)

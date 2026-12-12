@@ -358,6 +358,73 @@ public:
      * @return Pointer to tile, or nullptr if tile doesn't exist.
      */
     Page* getTile(int tx, int ty) const;
+
+    /**
+     * @brief Get a tile ONLY if already resident in memory (never touches disk).
+     *
+     * Used by the paint path so cold tiles never block the GUI/stylus thread
+     * on synchronous disk I/O, JSON parsing, or image decoding.
+     */
+    Page* getLoadedTile(int tx, int ty) const;
+
+    /**
+     * @brief True if the tile exists on disk in the bundle but is not yet in memory.
+     */
+    bool isTileOnDisk(int tx, int ty) const;
+
+    /**
+     * @brief Immutable value-copied job payload for background tile decoding.
+     *
+     * Worker threads touch only this struct and disk files — never the Document.
+     */
+    struct TileLoadJob {
+        TileCoord coord{0, 0};
+        QString bundlePath;
+        bool checkOcrSidecar = false;
+        bool isEdgeless = true;
+        std::vector<LayerDefinition> edgelessLayers;
+        int edgelessActiveLayerIndex = 0;
+        Page::BackgroundType defaultBackgroundType = Page::BackgroundType::Grid;
+        QColor defaultBackgroundColor = Qt::white;
+        QColor defaultGridColor = QColor(200, 200, 200);
+        int defaultGridSpacing = 32;
+        int defaultLineSpacing = 32;
+    };
+
+    /**
+     * @brief Result produced by decodeTileFromDiskAsync() on a worker thread.
+     *
+     * Uses a shared unique_ptr box so QFuture<DecodedTileResult> stays
+     * copy-constructible on both Qt 5 and Qt 6 while moving ownership cleanly
+     * into m_tiles on the GUI thread.
+     */
+    struct DecodedTileResult {
+        TileCoord coord{0, 0};
+        std::shared_ptr<std::unique_ptr<Page>> tileHolder;
+        QVector<QPair<QString, QImage>> decodedImages;  ///< objectId -> decoded QImage
+        bool ok = false;
+        bool missingOrCorrupt = false;
+    };
+
+    /**
+     * @brief Capture an immutable decode job for @p coord (GUI-thread only).
+     */
+    TileLoadJob makeTileLoadJob(TileCoord coord) const;
+
+    /**
+     * @brief Read, parse, and decode a tile + its images/OCR off the GUI thread.
+     *
+     * Pure static worker entry point: never accesses Document or QPixmap.
+     */
+    static DecodedTileResult decodeTileFromDiskAsync(const TileLoadJob& job);
+
+    /**
+     * @brief Install a background-decoded tile into m_tiles (GUI-thread only).
+     *
+     * If the tile was already created/loaded synchronously meanwhile, the
+     * in-memory authoritative tile is preserved and returned.
+     */
+    Page* installDecodedTile(DecodedTileResult&& result) const;
     
     /**
      * @brief Get or create a tile at the given coordinate.
@@ -2089,6 +2156,8 @@ private:
     // ===== Tile Persistence (Phase E5) =====
     QString m_bundlePath;                           ///< Path to .snb bundle directory
     mutable std::set<TileCoord> m_tileIndex;        ///< All tile coords that exist on disk (mutable for lazy-load failure cleanup)
+    mutable std::set<TileCoord> m_tileOcrIndex;     ///< Tile coords known to have a .ocr.json sidecar on disk
+    mutable bool m_tileOcrIndexReady = false;       ///< True when m_tileOcrIndex has been populated from disk
     mutable std::set<TileCoord> m_dirtyTiles;       ///< Tiles modified since last save
     std::set<TileCoord> m_deletedTiles;             ///< Tiles to delete from disk on next save
     bool m_lazyLoadEnabled = false;                 ///< True after loading from bundle

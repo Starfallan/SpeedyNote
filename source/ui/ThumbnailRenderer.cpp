@@ -1,12 +1,14 @@
 #include "ThumbnailRenderer.h"
 #include "../core/DarkModeUtils.h"
 #include "../core/Document.h"
+#include "../core/MemoryBudget.h"
 #include "../core/Page.h"
 #include "../layers/VectorLayer.h"
 #include "../pdf/PdfProvider.h"
 
 #include <QPainter>
 #include <QtConcurrent>
+#include <QThread>
 #include <QThreadStorage>
 #include <QDebug>
 
@@ -32,6 +34,18 @@ QThreadStorage<ThumbPdfCache> s_thumbPdfCache;
 ThumbnailRenderer::ThumbnailRenderer(QObject* parent)
     : QObject(parent)
 {
+    // Cap thumbnail worker concurrency and lifetime for budget hardware so
+    // background thumbnails never starve stylus input / main PDF renders, and
+    // idle threads automatically release their thread-local MuPDF providers.
+    const auto& budget = MemoryBudget::hostProfile();
+    const int budgetMax = (budget.tier == MemoryBudget::Tier::Standard && QThread::idealThreadCount() >= 4)
+        ? 2 : 1;
+    m_maxConcurrent = budgetMax;
+    m_threadPool.setMaxThreadCount(budgetMax);
+    m_threadPool.setExpiryTimeout(5000);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 2, 0)
+    m_threadPool.setThreadPriority(QThread::LowPriority);
+#endif
 }
 
 ThumbnailRenderer::~ThumbnailRenderer()
@@ -84,7 +98,7 @@ void ThumbnailRenderer::cancelAll()
     m_pendingRequests.clear();
     
     // Cancel active watchers
-    for (QFutureWatcher<QPair<int, QPixmap>>* watcher : m_activeWatchers) {
+    for (QFutureWatcher<QPair<int, QImage>>* watcher : m_activeWatchers) {
         watcher->cancel();
         watcher->waitForFinished();
         delete watcher;
@@ -113,7 +127,11 @@ bool ThumbnailRenderer::isPending(int pageIndex) const
 void ThumbnailRenderer::setMaxConcurrentRenders(int max)
 {
     QMutexLocker locker(&m_mutex);
-    m_maxConcurrent = qMax(1, max);
+    const auto& budget = MemoryBudget::hostProfile();
+    const int budgetCap = (budget.tier == MemoryBudget::Tier::Standard && QThread::idealThreadCount() >= 4)
+        ? 2 : 1;
+    m_maxConcurrent = qBound(1, max, budgetCap);
+    m_threadPool.setMaxThreadCount(m_maxConcurrent);
 }
 
 void ThumbnailRenderer::startNextTask()
@@ -148,16 +166,17 @@ void ThumbnailRenderer::startNextTask()
         int pageIndex = snapshot.pageIndex;
         m_activePages.insert(pageIndex);
         
-        auto* watcher = new QFutureWatcher<QPair<int, QPixmap>>(this);
-        connect(watcher, &QFutureWatcher<QPair<int, QPixmap>>::finished,
+        auto* watcher = new QFutureWatcher<QPair<int, QImage>>(this);
+        connect(watcher, &QFutureWatcher<QPair<int, QImage>>::finished,
                 this, &ThumbnailRenderer::onRenderFinished);
         
         m_activeWatchers.append(watcher);
         
-        QFuture<QPair<int, QPixmap>> future = QtConcurrent::run([snapshot = std::move(snapshot)]() {
-            QPixmap result = renderFromSnapshot(snapshot);
-            return qMakePair(snapshot.pageIndex, result);
-        });
+        QFuture<QPair<int, QImage>> future = QtConcurrent::run(&m_threadPool,
+            [snapshot = std::move(snapshot)]() {
+                QImage result = renderFromSnapshot(snapshot);
+                return qMakePair(snapshot.pageIndex, std::move(result));
+            });
         
         watcher->setFuture(future);
     }
@@ -170,13 +189,13 @@ void ThumbnailRenderer::onRenderFinished()
     }
     
     // QFutureWatcher is a template without Q_OBJECT, so use static_cast
-    auto* watcher = static_cast<QFutureWatcher<QPair<int, QPixmap>>*>(sender());
+    auto* watcher = static_cast<QFutureWatcher<QPair<int, QImage>>*>(sender());
     if (!watcher) {
         return;
     }
     
     // Get result before we lock the mutex
-    QPair<int, QPixmap> result;
+    QPair<int, QImage> result;
     bool wasCancelled = watcher->isCanceled();
     if (!wasCancelled) {
         result = watcher->result();
@@ -192,15 +211,16 @@ void ThumbnailRenderer::onRenderFinished()
         }
     }
     
-    // Delete watcher immediately to free the QFuture's result QPixmap.
+    // Delete watcher immediately to free the QFuture's result QImage.
     // Safe per Qt docs: "always safe to delete a QObject from within a slot
     // connected to that object's own signal." The watcher has already been
     // removed from m_activeWatchers and the result extracted above.
     delete watcher;
     
-    // Emit result if not cancelled
+    // Convert QImage -> QPixmap on the GUI thread and emit result if not cancelled
     if (!wasCancelled && !result.second.isNull()) {
-        emit thumbnailReady(result.first, result.second);
+        QPixmap pixmap = QPixmap::fromImage(std::move(result.second));
+        emit thumbnailReady(result.first, pixmap);
     }
     
     // Try to start next task
@@ -272,14 +292,14 @@ ThumbnailRenderer::ThumbnailSnapshot ThumbnailRenderer::createSnapshot(
         }
     }
     
-    // Pre-render objects to a pixmap on main thread
-    // Objects may contain QPixmap data that isn't safe to copy across threads
+    // Pre-render objects to a thread-safe QImage on the main thread
     if (page->objectCount() > 0 && pageSize.width() > 0 && pageSize.height() > 0) {
         int physicalWidth = static_cast<int>(thumbnailWidth * dpr);
         int physicalHeight = static_cast<int>(thumbnailHeight * dpr);
         
         if (physicalWidth > 0 && physicalHeight > 0) {
-            snapshot.objectsLayer = QPixmap(physicalWidth, physicalHeight);
+            snapshot.objectsLayer = QImage(physicalWidth, physicalHeight,
+                                           QImage::Format_ARGB32_Premultiplied);
             
             if (!snapshot.objectsLayer.isNull()) {
                 snapshot.hasObjects = true;
@@ -307,10 +327,10 @@ ThumbnailRenderer::ThumbnailSnapshot ThumbnailRenderer::createSnapshot(
     return snapshot;
 }
 
-QPixmap ThumbnailRenderer::renderFromSnapshot(const ThumbnailSnapshot& snapshot)
+QImage ThumbnailRenderer::renderFromSnapshot(const ThumbnailSnapshot& snapshot)
 {
     if (!snapshot.valid) {
-        return QPixmap();
+        return QImage();
     }
     
     int width = snapshot.width;
@@ -318,7 +338,7 @@ QPixmap ThumbnailRenderer::renderFromSnapshot(const ThumbnailSnapshot& snapshot)
     QSizeF pageSize = snapshot.pageSize;
     
     if (pageSize.width() <= 0 || pageSize.height() <= 0) {
-        return QPixmap();
+        return QImage();
     }
     
     // Calculate thumbnail dimensions
@@ -330,11 +350,11 @@ QPixmap ThumbnailRenderer::renderFromSnapshot(const ThumbnailSnapshot& snapshot)
     int physicalHeight = static_cast<int>(thumbnailHeight * dpr);
     
     if (physicalWidth <= 0 || physicalHeight <= 0) {
-        return QPixmap();
+        return QImage();
     }
     
-    // Render PDF background in the worker thread (deferred from createSnapshot)
-    QPixmap pdfBackground;
+    // Render PDF background in the worker thread into a thread-safe QImage
+    QImage pdfBackground;
     if (snapshot.pdfPageNumber >= 0 && !snapshot.pdfSourcePath.isEmpty() && snapshot.pdfDpi > 0) {
         // Render via a thread-local provider keyed by the resolved source path so the
         // worker never touches the Document's provider map from a non-main thread.
@@ -348,22 +368,22 @@ QPixmap ThumbnailRenderer::renderFromSnapshot(const ThumbnailSnapshot& snapshot)
                         snapshot.pdfPageNumber, snapshot.pdfDpi);
                     DarkModeUtils::invertImageLightness(pdfImage, imgRegions);
                 }
-                pdfBackground = QPixmap::fromImage(pdfImage);
+                pdfBackground = std::move(pdfImage);
             }
             threadPdf->trimStore();
         }
     }
     
-    QPixmap thumbnail(physicalWidth, physicalHeight);
+    QImage thumbnail(physicalWidth, physicalHeight, QImage::Format_ARGB32_Premultiplied);
     if (thumbnail.isNull()) {
-        return QPixmap();
+        return QImage();
     }
     thumbnail.setDevicePixelRatio(dpr);
     thumbnail.fill(Qt::white);
     
     QPainter painter(&thumbnail);
     if (!painter.isActive()) {
-        return QPixmap();
+        return QImage();
     }
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
@@ -378,7 +398,7 @@ QPixmap ThumbnailRenderer::renderFromSnapshot(const ThumbnailSnapshot& snapshot)
     QRectF pageRect(0, 0, pageSize.width(), pageSize.height());
     
     if (!pdfBackground.isNull()) {
-        painter.drawPixmap(pageRect.toRect(), pdfBackground);
+        painter.drawImage(pageRect.toRect(), pdfBackground);
     } else {
         Page::renderBackgroundPattern(
             painter,
@@ -412,7 +432,7 @@ QPixmap ThumbnailRenderer::renderFromSnapshot(const ThumbnailSnapshot& snapshot)
     // 3. Render pre-rendered objects layer
     if (snapshot.hasObjects && !snapshot.objectsLayer.isNull()) {
         painter.resetTransform();
-        painter.drawPixmap(0, 0, snapshot.objectsLayer);
+        painter.drawImage(0, 0, snapshot.objectsLayer);
     }
     
     painter.end();

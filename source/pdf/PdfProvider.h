@@ -184,6 +184,22 @@ public:
      * @return Page size in points, or empty QSizeF if invalid.
      */
     virtual QSizeF pageSize(int pageIndex) const = 0;
+
+    /**
+     * @brief Batch-query all page sizes in points (1/72 inch).
+     *
+     * Backends can override this to read page boxes in a single lock/pass
+     * without allocating full page structures for every page.
+     */
+    virtual QVector<QSizeF> allPageSizes() const {
+        const int count = pageCount();
+        QVector<QSizeF> sizes;
+        sizes.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            sizes.append(pageSize(i));
+        }
+        return sizes;
+    }
     
     // ===== Rendering =====
     
@@ -297,6 +313,17 @@ public:
      * caches the result at a higher level (e.g. QPixmap thumbnail cache).
      */
     virtual void trimStore() const {}
+
+    /**
+     * @brief Shrink the internal resource cache to @p percent of its configured max.
+     *
+     * Passing 0 frees all cached resources (equivalent to trimStore()).
+     * Non-zero values retain a bounded working set across consecutive renders
+     * (e.g. high-DPI panning on an image-heavy page) without unbounded growth.
+     */
+    virtual void trimStoreToPercent(unsigned int percent) const {
+        if (percent == 0u) trimStore();
+    }
 
     // ===== Text Selection =====
     

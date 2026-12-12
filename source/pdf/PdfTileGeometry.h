@@ -141,6 +141,117 @@ inline TileRegion computeRegion(double pageW, double pageH,
 }
 
 /**
+ * @brief Compute a minimal snapped strip region covering uncovered pan exposure.
+ *
+ * When a small pan exposes only an edge strip of the viewport (<= 65% of the
+ * visible page area), rasterising only that uncovered bounding box plus a
+ * forward lead margin avoids re-rendering the 65-85% of the viewport already
+ * covered by cached tiles. Falls back to computeRegion() when the uncovered
+ * fraction is large or when snapping would approach full-viewport area.
+ *
+ * @param pageW,pageH   Page dimensions in page units.
+ * @param visX,visY,visW,visH Visible page rectangle in page units.
+ * @param missX,missY,missW,missH Bounding box of missing regions in page units.
+ * @param dirX,dirY     Travel direction (-1, 0, +1) for directional lead margin.
+ * @param p             Tuning knobs.
+ */
+inline TileRegion computeMissingStripRegion(double pageW, double pageH,
+                                            double visX, double visY,
+                                            double visW, double visH,
+                                            double missX, double missY,
+                                            double missW, double missH,
+                                            int dirX, int dirY,
+                                            const Params& p)
+{
+    const TileRegion full = computeRegion(pageW, pageH, visX, visY, visW, visH, p);
+    if (!full.valid || !(missW > 0.0) || !(missH > 0.0))
+        return full;
+
+    const double visArea = std::max(1e-6, visW * visH);
+    const double missArea = missW * missH;
+    // Major miss (initial open, jump, zoom): render the full viewport+margin
+    // in one atomic tile so we do not fragment the cache.
+    if (missArea > visArea * 0.65)
+        return full;
+
+    const double marginUnits = p.marginPx / p.deviceScale;
+    const double seamUnits = std::min(p.quantumUnits, std::max(2.0, 8.0 / p.deviceScale));
+
+    // Clamp missing box to page
+    double x0 = std::max(0.0, missX);
+    double y0 = std::max(0.0, missY);
+    double x1 = std::min(pageW, missX + missW);
+    double y1 = std::min(pageH, missY + missH);
+    if (!(x1 > x0) || !(y1 > y0))
+        return full;
+
+    // Expand generously along the leading/unconstrained sides and keep only a
+    // thin seam overlap along the already-covered edge.
+    const bool horizontalStrip = (missW >= visW * 0.85) && (missH < visH * 0.85);
+    const bool verticalStrip   = (missH >= visH * 0.85) && (missW < visW * 0.85);
+
+    if (horizontalStrip) {
+        x0 -= marginUnits;
+        x1 += marginUnits;
+        if (dirY > 0) {
+            y0 -= seamUnits;
+            y1 += marginUnits;
+        } else if (dirY < 0) {
+            y0 -= marginUnits;
+            y1 += seamUnits;
+        } else {
+            y0 -= seamUnits;
+            y1 += seamUnits;
+        }
+    } else if (verticalStrip) {
+        y0 -= marginUnits;
+        y1 += marginUnits;
+        if (dirX > 0) {
+            x0 -= seamUnits;
+            x1 += marginUnits;
+        } else if (dirX < 0) {
+            x0 -= marginUnits;
+            x1 += seamUnits;
+        } else {
+            x0 -= seamUnits;
+            x1 += seamUnits;
+        }
+    } else {
+        x0 -= (dirX < 0) ? marginUnits : seamUnits;
+        x1 += (dirX > 0) ? marginUnits : seamUnits;
+        y0 -= (dirY < 0) ? marginUnits : seamUnits;
+        y1 += (dirY > 0) ? marginUnits : seamUnits;
+    }
+
+    // Snap outwards to the quantum grid and clamp back to the page.
+    x0 = std::max(0.0, std::floor(x0 / p.quantumUnits) * p.quantumUnits);
+    y0 = std::max(0.0, std::floor(y0 / p.quantumUnits) * p.quantumUnits);
+    x1 = std::min(pageW, std::ceil(x1 / p.quantumUnits) * p.quantumUnits);
+    y1 = std::min(pageH, std::ceil(y1 / p.quantumUnits) * p.quantumUnits);
+    if (!(x1 > x0) || !(y1 > y0))
+        return full;
+
+    const double stripArea = (x1 - x0) * (y1 - y0);
+    const double fullArea = std::max(1e-6, full.wUnits * full.hUnits);
+    if (stripArea >= fullArea * 0.85)
+        return full;
+
+    TileRegion r;
+    r.xUnits = x0;
+    r.yUnits = y0;
+    r.wUnits = x1 - x0;
+    r.hUnits = y1 - y0;
+
+    constexpr double kUnitsToPoints = 72.0 / 96.0;
+    r.xPt = x0 * kUnitsToPoints;
+    r.yPt = y0 * kUnitsToPoints;
+    r.wPt = r.wUnits * kUnitsToPoints;
+    r.hPt = r.hUnits * kUnitsToPoints;
+    r.valid = true;
+    return r;
+}
+
+/**
  * @brief Does an already-rendered region fully cover the given viewport?
  *
  * Snapping alone cannot make a small pan reuse a tile: the snapped key moves a

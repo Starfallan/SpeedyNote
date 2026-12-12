@@ -889,6 +889,7 @@ set(CORE_SOURCES
     source/core/MarkdownNote.cpp
     source/core/ShortcutManager.cpp
     source/core/DarkModeUtils.cpp
+    source/core/MemoryBudget.cpp
 )
 
 # Inserted objects (images, links, etc.)

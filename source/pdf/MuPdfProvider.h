@@ -16,8 +16,10 @@
 // ============================================================================
 
 #include "PdfProvider.h"
+#include <QHash>
 #include <QMutex>
 #include <cstddef>
+#include <deque>
 
 // Forward declarations for MuPDF types (avoid exposing mupdf headers)
 struct fz_context;
@@ -64,6 +66,7 @@ public:
     
     // ===== Page Info =====
     QSizeF pageSize(int pageIndex) const override;
+    QVector<QSizeF> allPageSizes() const override;
     
     // ===== Rendering =====
     QImage renderPageToImage(int pageIndex, qreal dpi) const override;
@@ -71,6 +74,7 @@ public:
                                    const QRectF& clipRegionPt) const override;
     QVector<QRect> imageRegions(int pageIndex, qreal dpi) const override;
     void trimStore() const override;
+    void trimStoreToPercent(unsigned int percent) const override;
     
     // ===== Text Selection =====
     QVector<PdfTextBox> textBoxes(int pageIndex) const override;
@@ -79,6 +83,10 @@ public:
     // ===== Links =====
     QVector<PdfLink> links(int pageIndex) const override;
     bool supportsLinks() const override { return true; }
+
+    struct ImageRectPt {
+        float x0, y0, x1, y1;
+    };
     
 private:
     friend class PdfRenderLifecycleTests;
@@ -114,5 +122,12 @@ private:
     
     // Mutex for thread-safety on Android (main thread sync + background async renders)
     mutable QMutex m_mutex;
+
+    // Cached PDF-point-space image bounding boxes per page (for dark-mode masking).
+    // Bounded FIFO cache guarded by m_mutex so panning/zooming never replays
+    // the full page display list just to rediscover raster images.
+    static constexpr int kMaxCachedImageRegionPages = 64;
+    mutable QHash<int, QVector<ImageRectPt>> m_imageRegionsCache;
+    mutable std::deque<int> m_imageRegionsOrder;
 };
 

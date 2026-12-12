@@ -470,6 +470,17 @@ void Page::rebuildAffinityMap()
             objectsByAffinity[affinity].push_back(obj.get());
         }
     }
+
+    // Keep each affinity group pre-sorted by zOrder so paint paths avoid
+    // per-frame vector copies and sorting.
+    for (auto& [affinity, group] : objectsByAffinity) {
+        if (group.size() > 1) {
+            std::sort(group.begin(), group.end(),
+                      [](const InsertedObject* a, const InsertedObject* b) {
+                          return a->zOrder < b->zOrder;
+                      });
+        }
+    }
 }
 
 bool Page::updateObjectAffinity(const QString& id, int newAffinity)

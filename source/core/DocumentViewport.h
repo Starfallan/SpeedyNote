@@ -4021,6 +4021,10 @@ private:
     // ===== Async PDF Preloading =====
     QTimer* m_pdfPreloadTimer = nullptr;  ///< Coalesces latest visible demand
     QList<QFutureWatcher<QImage>*> m_activePdfWatchers;  ///< Active async render operations (returns QImage for thread safety)
+    /// Bounded cross-DPI preview fallback populated only on zoom changes so
+    /// zooming never flashes blank white paper while the sharp target DPI renders.
+    /// Cleared immediately on document/theme/content changes and when exact-DPI arrives.
+    QVector<PdfCacheEntry> m_pdfFallbackPages;
     // One admitted render per viewport; all viewports also share a process-wide
     // admission limit. No list of obsolete viewport positions is queued.
     int m_pdfRenderPageIndex = -1;
@@ -4034,6 +4038,16 @@ private:
     std::shared_ptr<const int> m_pdfWorkerIdentity = std::make_shared<const int>(0);
     std::shared_ptr<std::atomic<bool>> m_pdfRenderObsolete;
     QSet<QString> m_failedPdfRequests;  ///< Retry only after explicit demand changes
+
+    // ===== Async Edgeless Tile Loading =====
+    // Keeps paintEvent() free of synchronous disk I/O, JSON parsing, and image
+    // decoding when panning into cold edgeless tiles on budget hardware.
+    QList<QFutureWatcher<Document::DecodedTileResult>*> m_activeEdgelessTileWatchers;
+    QSet<QPair<int, int>> m_edgelessTilesInFlight;
+    QVector<Document::TileCoord> m_edgelessTileQueue;
+    bool m_edgelessTilePumpScheduled = false;
+    std::shared_ptr<std::atomic<quint64>> m_edgelessTileGeneration =
+        std::make_shared<std::atomic<quint64>>(0);
 
     // ===== Scroll-activity gate (SP1) =====
     // The immediate-pan route (wheel/touchpad/scroll-bar) marks itself active on
@@ -4507,7 +4521,7 @@ private:
      * @brief Invalidate the entire PDF cache.
      * Called when zoom changes (DPI changed) or document changes.
      */
-    void invalidatePdfCache();
+    void invalidatePdfCache(bool preserveFallback = false);
     
     /**
      * @brief Invalidate a single page in the PDF cache.
@@ -5646,8 +5660,14 @@ private:
      * @param coord The tile coordinate (used to compute tile-local viewport
      *              for the focus-cache tier dispatcher).
      */
+    struct ResolvedEdgelessTile {
+        Document::TileCoord coord;
+        Page* tile = nullptr;
+    };
+
     void renderTileLayerStrokes(QPainter& painter, Page* tile, int layerIdx,
-                                Document::TileCoord coord);
+                                Document::TileCoord coord,
+                                const QSet<QString>* precomputedExcludeIds = nullptr);
 
     /**
      * @brief Shared dispatch for one edgeless layer at a chosen render tier.
@@ -5684,6 +5704,18 @@ private:
      */
     void renderEdgelessObjectsWithAffinity(QPainter& painter, int affinity, 
                                             const QVector<Document::TileCoord>& allTiles);
+    void renderEdgelessObjectsWithAffinity(QPainter& painter, int affinity,
+                                            const QVector<ResolvedEdgelessTile>& loadedTiles);
+
+    // ===== Async Edgeless Tile Loader Helpers =====
+    void enqueueAsyncEdgelessTileLoad(Document::TileCoord coord);
+    void pumpAsyncEdgelessTileLoads();
+    void cancelEdgelessTileLoads();
+
+    // ===== Cross-DPI PDF Fallback Helpers =====
+    void captureVisiblePdfFallbacks();
+    QPixmap lookupFallbackPdfPage(const QString& sourceId, int pageIndex, qreal* outDpi = nullptr) const;
+    void dropFallbackPdfPage(const QString& sourceId, int pageIndex);
     
     /**
      * @brief Draw tile boundary grid lines for debugging.

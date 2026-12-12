@@ -526,6 +526,7 @@ struct VectorStroke {
         }
         
         QJsonArray pointsArray = obj["points"].toArray();
+        stroke.points.reserve(pointsArray.size());
         for (const auto& val : pointsArray) {
             stroke.points.append(StrokePoint::fromJson(val.toObject()));
         }

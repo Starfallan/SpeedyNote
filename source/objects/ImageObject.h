@@ -113,6 +113,23 @@ public:
      * If imagePath is absolute, basePath is ignored.
      */
     bool loadImage(const QString& basePath = QString());
+
+    /**
+     * @brief Decode an image file on a worker thread (thread-safe, no QPixmap).
+     *
+     * Uses QImageReader with auto-transform so EXIF orientation is respected.
+     * Pass @p maxDecodeDim > 0 to cap decoded dimensions for memory-constrained
+     * display paths (0 decodes at native resolution).
+     */
+    static QImage decodeImageFromDisk(const QString& fullFilePath, int maxDecodeDim = 0);
+
+    /**
+     * @brief Apply a QImage decoded on a worker thread (GUI-thread only).
+     *
+     * Converts to QPixmap, marks the asset persisted, and fills missing
+     * size/aspect metadata identically to loadImage().
+     */
+    bool applyDecodedImage(const QImage& image);
     
     /**
      * @brief Check if the image is loaded.

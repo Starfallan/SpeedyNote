@@ -244,6 +244,65 @@ QVector<PdfOutlineItem> MuPdfProvider::convertOutline(fz_outline* ol) const
 // Page Info
 // ============================================================================
 
+namespace {
+
+inline fz_rect normalizePdfRect(fz_rect r) noexcept
+{
+    if (r.x0 > r.x1) std::swap(r.x0, r.x1);
+    if (r.y0 > r.y1) std::swap(r.y0, r.y1);
+    return r;
+}
+
+bool fastPdfPageSize(fz_context* ctx, pdf_document* pdf, int pageIndex, QSizeF& outSize)
+{
+    if (!pdf) return false;
+    bool ok = false;
+    fz_try(ctx) {
+        pdf_obj* pageObj = pdf_lookup_page_obj(ctx, pdf, pageIndex);
+        if (pageObj) {
+            pdf_obj* mediaObj = pdf_dict_get_inheritable(ctx, pageObj, PDF_NAME(MediaBox));
+            if (mediaObj) {
+                fz_rect box = normalizePdfRect(pdf_to_rect(ctx, mediaObj));
+                pdf_obj* cropObj = pdf_dict_get_inheritable(ctx, pageObj, PDF_NAME(CropBox));
+                if (cropObj) {
+                    fz_rect crop = normalizePdfRect(pdf_to_rect(ctx, cropObj));
+                    fz_rect clipped = fz_intersect_rect(box, crop);
+                    if (!fz_is_empty_rect(clipped)) {
+                        box = clipped;
+                    }
+                }
+                float w = box.x1 - box.x0;
+                float h = box.y1 - box.y0;
+                if (w > 0.0f && h > 0.0f) {
+                    pdf_obj* userUnitObj = pdf_dict_gets(ctx, pageObj, "UserUnit");
+                    if (userUnitObj) {
+                        const float userUnit = pdf_to_real(ctx, userUnitObj);
+                        if (userUnit > 0.0f) {
+                            w *= userUnit;
+                            h *= userUnit;
+                        }
+                    }
+                    pdf_obj* rotObj = pdf_dict_get_inheritable(ctx, pageObj, PDF_NAME(Rotate));
+                    if (rotObj) {
+                        const int rot = ((pdf_to_int(ctx, rotObj) % 360) + 360) % 360;
+                        if (rot == 90 || rot == 270) {
+                            std::swap(w, h);
+                        }
+                    }
+                    outSize = QSizeF(w, h);
+                    ok = true;
+                }
+            }
+        }
+    }
+    fz_catch(ctx) {
+        ok = false;
+    }
+    return ok;
+}
+
+} // namespace
+
 QSizeF MuPdfProvider::pageSize(int pageIndex) const
 {
     QMutexLocker locker(&m_mutex);
@@ -252,53 +311,9 @@ QSizeF MuPdfProvider::pageSize(int pageIndex) const
         return QSizeF();
     }
 
-    if (pdf_document* pdf = pdf_specifics(m_ctx, m_doc)) {
-        QSizeF fastSize;
-        bool ok = false;
-        fz_try(m_ctx) {
-            pdf_obj* pageObj = pdf_lookup_page_obj(m_ctx, pdf, pageIndex);
-            if (pageObj) {
-                pdf_obj* mediaObj = pdf_dict_get_inheritable(m_ctx, pageObj, PDF_NAME(MediaBox));
-                if (mediaObj) {
-                    fz_rect box = fz_normalize_rect(pdf_to_rect(m_ctx, mediaObj));
-                    pdf_obj* cropObj = pdf_dict_get_inheritable(m_ctx, pageObj, PDF_NAME(CropBox));
-                    if (cropObj) {
-                        fz_rect crop = fz_normalize_rect(pdf_to_rect(m_ctx, cropObj));
-                        fz_rect clipped = fz_intersect_rect(box, crop);
-                        if (!fz_is_empty_rect(clipped)) {
-                            box = clipped;
-                        }
-                    }
-                    float w = box.x1 - box.x0;
-                    float h = box.y1 - box.y0;
-                    if (w > 0.0f && h > 0.0f) {
-                        pdf_obj* userUnitObj = pdf_dict_gets(m_ctx, pageObj, "UserUnit");
-                        if (userUnitObj) {
-                            const float userUnit = pdf_to_real(m_ctx, userUnitObj);
-                            if (userUnit > 0.0f) {
-                                w *= userUnit;
-                                h *= userUnit;
-                            }
-                        }
-                        pdf_obj* rotObj = pdf_dict_get_inheritable(m_ctx, pageObj, PDF_NAME(Rotate));
-                        if (rotObj) {
-                            const int rot = ((pdf_to_int(m_ctx, rotObj) % 360) + 360) % 360;
-                            if (rot == 90 || rot == 270) {
-                                std::swap(w, h);
-                            }
-                        }
-                        fastSize = QSizeF(w, h);
-                        ok = true;
-                    }
-                }
-            }
-        }
-        fz_catch(m_ctx) {
-            ok = false;
-        }
-        if (ok) {
-            return fastSize;
-        }
+    QSizeF fastSize;
+    if (fastPdfPageSize(m_ctx, pdf_specifics(m_ctx, m_doc), pageIndex, fastSize)) {
+        return fastSize;
     }
     
     fz_rect bounds = fz_empty_rect;
@@ -326,64 +341,21 @@ QVector<QSizeF> MuPdfProvider::allPageSizes() const
     pdf_document* pdf = pdf_specifics(m_ctx, m_doc);
 
     for (int i = 0; i < m_pageCount; ++i) {
-        bool ok = false;
-        if (pdf) {
-            fz_try(m_ctx) {
-                pdf_obj* pageObj = pdf_lookup_page_obj(m_ctx, pdf, i);
-                if (pageObj) {
-                    pdf_obj* mediaObj = pdf_dict_get_inheritable(m_ctx, pageObj, PDF_NAME(MediaBox));
-                    if (mediaObj) {
-                        fz_rect box = fz_normalize_rect(pdf_to_rect(m_ctx, mediaObj));
-                        pdf_obj* cropObj = pdf_dict_get_inheritable(m_ctx, pageObj, PDF_NAME(CropBox));
-                        if (cropObj) {
-                            fz_rect crop = fz_normalize_rect(pdf_to_rect(m_ctx, cropObj));
-                            fz_rect clipped = fz_intersect_rect(box, crop);
-                            if (!fz_is_empty_rect(clipped)) {
-                                box = clipped;
-                            }
-                        }
-                        float w = box.x1 - box.x0;
-                        float h = box.y1 - box.y0;
-                        if (w > 0.0f && h > 0.0f) {
-                            pdf_obj* userUnitObj = pdf_dict_gets(m_ctx, pageObj, "UserUnit");
-                            if (userUnitObj) {
-                                const float userUnit = pdf_to_real(m_ctx, userUnitObj);
-                                if (userUnit > 0.0f) {
-                                    w *= userUnit;
-                                    h *= userUnit;
-                                }
-                            }
-                            pdf_obj* rotObj = pdf_dict_get_inheritable(m_ctx, pageObj, PDF_NAME(Rotate));
-                            if (rotObj) {
-                                const int rot = ((pdf_to_int(m_ctx, rotObj) % 360) + 360) % 360;
-                                if (rot == 90 || rot == 270) {
-                                    std::swap(w, h);
-                                }
-                            }
-                            sizes[i] = QSizeF(w, h);
-                            ok = true;
-                        }
-                    }
-                }
-            }
-            fz_catch(m_ctx) {
-                ok = false;
-            }
+        if (fastPdfPageSize(m_ctx, pdf, i, sizes[i])) {
+            continue;
         }
 
-        if (!ok) {
-            fz_rect bounds = fz_empty_rect;
-            fz_try(m_ctx) {
-                fz_page* page = fz_load_page(m_ctx, m_doc, i);
-                bounds = fz_bound_page(m_ctx, page);
-                fz_drop_page(m_ctx, page);
-            }
-            fz_catch(m_ctx) {
-                bounds = fz_empty_rect;
-            }
-            if (!fz_is_empty_rect(bounds)) {
-                sizes[i] = QSizeF(bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
-            }
+        fz_rect bounds = fz_empty_rect;
+        fz_try(m_ctx) {
+            fz_page* page = fz_load_page(m_ctx, m_doc, i);
+            bounds = fz_bound_page(m_ctx, page);
+            fz_drop_page(m_ctx, page);
+        }
+        fz_catch(m_ctx) {
+            bounds = fz_empty_rect;
+        }
+        if (!fz_is_empty_rect(bounds)) {
+            sizes[i] = QSizeF(bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
         }
     }
 

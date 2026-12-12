@@ -522,10 +522,21 @@ class PdfRenderLifecycleTests {
         c.check(view.m_panOffset == target && view.m_focusCacheSuspended && view.m_scrollActive
                 && !view.m_focusRebuildTimer->isActive() && !view.m_scrollSettleTimer->isActive(),
                 "edgeless held pan follows demand without focus rebuild or settle housekeeping");
-        const QImage presented = view.grabOpaqueViewport().toImage();
-        c.check(document->isTileLoaded(targetTile)
+        // Cold edgeless tiles are decoded asynchronously off the GUI thread so
+        // panning never blocks stylus input. First paint enqueues the tile; wait
+        // for background decode + held pan frame damage composition.
+        view.grabOpaqueViewport();
+        c.check(waitUntil([&] {
+                    if (view.m_gesture.panFrameRefreshDue)
+                        view.grabOpaqueViewport();
+                    return document->isTileLoaded(targetTile)
+                        && view.m_activeEdgelessTileWatchers.isEmpty()
+                        && !view.m_gesture.panFrameDirty
+                        && view.m_gesture.panFrameDamage.isEmpty();
+                })
                 && view.m_gesture.activeType == DocumentViewport::ViewportGestureState::Pan,
                 "cold edgeless tile loads during paint without releasing the gesture");
+        const QImage presented = view.grabOpaqueViewport().toImage();
         const qreal dpr = view.m_gesture.frameDevicePixelRatio;
         c.check(presented.pixelColor(qRound(96 * dpr), qRound(96 * dpr)) == QColor(Qt::green),
                 "newly loaded image is visible in the held widget frame");

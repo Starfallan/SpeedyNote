@@ -6104,11 +6104,11 @@ QSet<int> DocumentViewport::protectedPdfPages(bool speculative) const
         const int last = qMin(m_document->pageCount() - 1, visible.last() + buffer);
         const qreal dpi = effectivePdfDpi();
         for (int pageIndex = first; pageIndex <= last; ++pageIndex) {
-            if (!m_document->isPageLoaded(pageIndex)) continue;
-            const Page* page = m_document->page(pageIndex);
-            if (!page || page->backgroundType != Page::BackgroundType::PDF) continue;
+            QString pageSourceId;
+            int pdfPageNumber = -1;
+            if (!m_document->pagePdfInfoAt(pageIndex, &pageSourceId, &pdfPageNumber)) continue;
             for (int i = 0; i < m_pdfCache.size(); ++i) {
-                if (m_pdfCache[i].matches(page->pdfSourceId, page->pdfPageNumber, dpi)) {
+                if (m_pdfCache[i].matches(pageSourceId, pdfPageNumber, dpi)) {
                     needed.insert(i);
                     break;
                 }
@@ -6133,17 +6133,18 @@ QSet<int> DocumentViewport::protectedPdfTiles(bool speculative) const
         const QRectF near = speculative
             ? view.adjusted(-view.width(), -view.height(), view.width(), view.height()) : view;
         for (int pageIndex : pagesInRect(near)) {
-            if (!m_document->isPageLoaded(pageIndex)) continue;
-            const Page* page = m_document->page(pageIndex);
-            if (!page || page->backgroundType != Page::BackgroundType::PDF) continue;
+            QString pageSourceId;
+            int pdfPageNumber = -1;
+            if (!m_document->pagePdfInfoAt(pageIndex, &pageSourceId, &pdfPageNumber)) continue;
             const QPointF origin = pagePosition(pageIndex);
+            const QSizeF pageSize = m_document->pageSizeAt(pageIndex);
             const QRectF visible = view.translated(-origin)
-                .intersected(QRectF(QPointF(0, 0), page->size));
+                .intersected(QRectF(QPointF(0, 0), pageSize));
             QVector<QRectF> remaining;
             if (!visible.isEmpty()) remaining.append(visible);
             for (int i : order) {
                 const PdfTileEntry& tile = m_pdfTileCache[i];
-                if (!tile.matches(page->pdfSourceId, page->pdfPageNumber, dpi)) continue;
+                if (!tile.matches(pageSourceId, pdfPageNumber, dpi)) continue;
                 bool contributes = false;
                 for (const auto& part : remaining) contributes |= part.intersects(tile.regionUnits);
                 if (contributes) {
@@ -6194,13 +6195,13 @@ bool DocumentViewport::makePdfTileCacheRoom(qint64 bytes, bool speculative, bool
                 || !old.matches(replacement->sourceId, replacement->pageIndex, replacement->dpi)) continue;
             bool replacesAllVisible = true;
             for (int pageIndex : visiblePages()) {
-                if (!m_document->isPageLoaded(pageIndex)) continue;
-                const Page* page = m_document->page(pageIndex);
-                if (!page || page->backgroundType != Page::BackgroundType::PDF
-                    || page->pdfSourceId != old.sourceId || page->pdfPageNumber != old.pageIndex) continue;
+                QString pageSourceId;
+                int pdfPageNumber = -1;
+                if (!m_document->pagePdfInfoAt(pageIndex, &pageSourceId, &pdfPageNumber)) continue;
+                if (pageSourceId != old.sourceId || pdfPageNumber != old.pageIndex) continue;
                 const QRectF wanted = old.regionUnits.intersected(
                     visibleRect().translated(-pagePosition(pageIndex)))
-                    .intersected(QRectF(QPointF(), page->size));
+                    .intersected(QRectF(QPointF(), m_document->pageSizeAt(pageIndex)));
                 if (!wanted.isEmpty() && !replacement->regionUnits.contains(wanted)) replacesAllVisible = false;
             }
             if (replacesAllVisible) protectedEntries.remove(i);
@@ -6225,14 +6226,14 @@ bool DocumentViewport::pdfResultFillsVisibleGap(const QString& source, int pageN
 {
     if (!m_document) return false;
     for (int index : visiblePages()) {
-        if (!m_document->isPageLoaded(index)) continue;
-        const Page* page = m_document->page(index);
-        if (!page || page->backgroundType != Page::BackgroundType::PDF
-            || page->pdfSourceId != source || page->pdfPageNumber != pageNumber) continue;
+        QString pageSourceId;
+        int pdfPageNumber = -1;
+        if (!m_document->pagePdfInfoAt(index, &pageSourceId, &pdfPageNumber)) continue;
+        if (pageSourceId != source || pdfPageNumber != pageNumber) continue;
         if (region.isEmpty()) return lookupCachedPdfPage(source, pageNumber, effectivePdfDpi()).isNull();
         const QRectF wanted = visibleRect().translated(-pagePosition(index))
-            .intersected(QRectF(QPointF(), page->size)).intersected(region);
-        if (!missingPdfRegions(page, wanted).isEmpty()) return true;
+            .intersected(QRectF(QPointF(), m_document->pageSizeAt(index))).intersected(region);
+        if (!uncoveredPdfRegion(lookupCachedPdfTiles(source, pageNumber, pdfTileDpi()), wanted).isEmpty()) return true;
     }
     return false;
 }
@@ -22054,7 +22055,6 @@ void DocumentViewport::pumpAsyncEdgelessTileLoads()
                 && m_document && m_document->isEdgeless()) {
                 Page* installed = m_document->installDecodedTile(std::move(result));
                 if (installed) {
-                    schedulePanFrameRefresh(true);
                     const int tilePx = Document::EDGELESS_TILE_SIZE;
                     const int margin = qMax(EDGELESS_STROKE_MARGIN, m_document->maxObjectExtent());
                     const QRectF tileDocRect(
@@ -22067,7 +22067,7 @@ void DocumentViewport::pumpAsyncEdgelessTileLoads()
                         documentToViewport(tileDocRect.bottomRight()));
                     const QRect dirty = vpRect.toAlignedRect().intersected(rect());
                     if (!dirty.isEmpty()) {
-                        update(dirty);
+                        repaintPdfRegion(dirty);
                     }
                 }
             }
@@ -22115,15 +22115,15 @@ void DocumentViewport::captureVisiblePdfFallbacks()
     updated.reserve(qMin(3, int(visible.size())));
     for (int pageIdx : visible) {
         if (updated.size() >= 3) break;
-        if (!m_document->isPageLoaded(pageIdx)) continue;
-        const Page* page = m_document->page(pageIdx);
-        if (!page || page->backgroundType != Page::BackgroundType::PDF || page->pdfPageNumber < 0) {
+        QString pageSourceId;
+        int pdfPageNumber = -1;
+        if (!m_document->pagePdfInfoAt(pageIdx, &pageSourceId, &pdfPageNumber)) {
             continue;
         }
         // Prefer the highest-DPI whole-page entry currently in m_pdfCache for this page.
         const PdfCacheEntry* best = nullptr;
         for (const PdfCacheEntry& entry : m_pdfCache) {
-            if (entry.sourceId == page->pdfSourceId && entry.pageIndex == page->pdfPageNumber
+            if (entry.sourceId == pageSourceId && entry.pageIndex == pdfPageNumber
                 && !entry.pixmap.isNull()) {
                 if (!best || entry.dpi > best->dpi) {
                     best = &entry;
@@ -22136,7 +22136,7 @@ void DocumentViewport::captureVisiblePdfFallbacks()
         }
         // If already in tiled mode, carry forward an existing fallback for this visible page.
         for (const PdfCacheEntry& prev : m_pdfFallbackPages) {
-            if (prev.sourceId == page->pdfSourceId && prev.pageIndex == page->pdfPageNumber
+            if (prev.sourceId == pageSourceId && prev.pageIndex == pdfPageNumber
                 && !prev.pixmap.isNull()) {
                 updated.append(prev);
                 break;

@@ -1617,6 +1617,39 @@ QSizeF Document::pageSizeAt(int index) const
     return p ? p->size : QSizeF();
 }
 
+bool Document::pagePdfInfoAt(int index, QString* outSourceId, int* outPdfPageNumber) const
+{
+    if (index < 0 || index >= m_pageOrder.size()) {
+        return false;
+    }
+
+    const QString& uuid = m_pageOrder[index];
+
+    // If the Page object is already loaded, trust its live fields.
+    auto loadedIt = m_loadedPages.find(uuid);
+    if (loadedIt != m_loadedPages.end() && loadedIt->second) {
+        const Page* p = loadedIt->second.get();
+        if (p->backgroundType != Page::BackgroundType::PDF || p->pdfPageNumber < 0) {
+            return false;
+        }
+        if (outSourceId) *outSourceId = p->pdfSourceId;
+        if (outPdfPageNumber) *outPdfPageNumber = p->pdfPageNumber;
+        return true;
+    }
+
+    // Unloaded pristine PDF page: resolve from lightweight metadata maps.
+    auto pdfIt = m_pagePdfIndex.find(uuid);
+    if (pdfIt == m_pagePdfIndex.end() || pdfIt->second < 0) {
+        return false;
+    }
+    if (outPdfPageNumber) *outPdfPageNumber = pdfIt->second;
+    if (outSourceId) {
+        auto srcIt = m_pagePdfSource.find(uuid);
+        *outSourceId = (srcIt != m_pagePdfSource.end()) ? srcIt->second : QString();
+    }
+    return true;
+}
+
 void Document::setPageSize(int index, const QSizeF& size)
 {
     if (index < 0 || index >= m_pageOrder.size()) {

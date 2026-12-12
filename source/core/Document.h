@@ -1646,6 +1646,17 @@ public:
      * Used for layout calculations without loading full page content.
      */
     QSizeF pageSizeAt(int index) const;
+
+    /**
+     * @brief Query a page's PDF source id and PDF page number without loading it.
+     *
+     * Reads from the loaded Page if resident (authoritative after in-memory edits),
+     * otherwise falls back to lightweight m_pagePdfIndex/m_pagePdfSource metadata
+     * so cache-protection checks work on unloaded pristine PDF pages too.
+     *
+     * @return true if @p index is a PDF-backed page with a valid pdfPageNumber >= 0.
+     */
+    bool pagePdfInfoAt(int index, QString* outSourceId, int* outPdfPageNumber) const;
     
     /**
      * @brief Update a page's size and sync the layout metadata.

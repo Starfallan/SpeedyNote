@@ -1728,6 +1728,26 @@ The button you press is assigned to %1.</source>
         <source>Only applies to Windows.</source>
         <translation type="unfinished">仅对 Windows 生效。</translation>
     </message>
+    <message>
+        <location filename="../../source/ControlPanelDialog.cpp" line="2282"/>
+        <source>Low-Latency Inking (DirectInk)</source>
+        <translation>低延迟书写（DirectInk）</translation>
+    </message>
+    <message>
+        <location filename="../../source/ControlPanelDialog.cpp" line="2288"/>
+        <source>Use Windows DirectInk for low-latency pen and marker rendering</source>
+        <translation>使用 Windows DirectInk 实现低延迟钢笔与记号笔渲染</translation>
+    </message>
+    <message>
+        <location filename="../../source/ControlPanelDialog.cpp" line="2295"/>
+        <source>Uses Windows DirectComposition for hardware-accelerated wet ink with lower stylus latency. Turn this off if you encounter pen rendering or overlay issues.</source>
+        <translation>通过 Windows DirectComposition 硬件加速绘制湿墨，显著降低手写笔延迟。如果遇到墨迹渲染或悬浮栏交互异常，可关闭此项。</translation>
+    </message>
+    <message>
+        <location filename="../../source/ControlPanelDialog.cpp" line="2304"/>
+        <source>Only available on 64-bit Windows.</source>
+        <translation>仅在 64 位 Windows 上可用。</translation>
+    </message>
 </context>
 <context>
     <name>CopyPagesToDocDialog</name>

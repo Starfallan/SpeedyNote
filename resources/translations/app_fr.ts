@@ -1893,6 +1893,26 @@ Le bouton pressé sera assigné à %1.</translation>
         <source>Only applies to Windows.</source>
         <translation>S'applique uniquement à Windows.</translation>
     </message>
+    <message>
+        <location filename="../../source/ControlPanelDialog.cpp" line="2282"/>
+        <source>Low-Latency Inking (DirectInk)</source>
+        <translation>Écriture à faible latence (DirectInk)</translation>
+    </message>
+    <message>
+        <location filename="../../source/ControlPanelDialog.cpp" line="2288"/>
+        <source>Use Windows DirectInk for low-latency pen and marker rendering</source>
+        <translation>Utiliser Windows DirectInk pour un rendu à faible latence du stylo et du marqueur</translation>
+    </message>
+    <message>
+        <location filename="../../source/ControlPanelDialog.cpp" line="2295"/>
+        <source>Uses Windows DirectComposition for hardware-accelerated wet ink with lower stylus latency. Turn this off if you encounter pen rendering or overlay issues.</source>
+        <translation>Utilise Windows DirectComposition pour une encre humide accélérée par le matériel avec une latence réduite du stylet. Désactivez cette option si vous rencontrez des problèmes de rendu du stylet ou de superposition.</translation>
+    </message>
+    <message>
+        <location filename="../../source/ControlPanelDialog.cpp" line="2304"/>
+        <source>Only available on 64-bit Windows.</source>
+        <translation>Uniquement disponible sous Windows 64 bits.</translation>
+    </message>
 </context>
 <context>
     <name>CopyPagesToDocDialog</name>

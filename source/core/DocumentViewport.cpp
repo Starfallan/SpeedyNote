@@ -25,6 +25,9 @@
 #include "../ui/panels/TextBoxFormatBar.h"
 #include "../ui/widgets/ActionBarButton.h"
 #include "../../markdown/qmarkdowntextedit.h"
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+#include "../windows/DirectInkBridge.h"
+#endif
 
 #include <QPainter>
 #include <QPaintEvent>
@@ -490,10 +493,27 @@ DocumentViewport::DocumentViewport(QWidget* parent)
     
     // Initialize PDF cache capacity based on default layout mode
     updatePdfCacheCapacity();
+
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    m_directInkEnabled = DirectInkBridge::isEnabledByDefaultOrEnv();
+    m_directInkBridge = new DirectInkBridge(
+        this,
+        [this](const QVector<DirectInkStrokeData>& strokes) {
+            commitDirectInkStrokes(strokes);
+        },
+        [this](const DirectInkUnprocessedEvent& ev) {
+            handleDirectInkUnprocessedInput(ev);
+        });
+#endif
 }
 
 DocumentViewport::~DocumentViewport()
 {
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    if (m_directInkBridge) {
+        m_directInkBridge->deactivate();
+    }
+#endif
     closeTextBoxFormatPopups(true);
     closeLinkObjectBarPopups(true);
     finishTextBoxFormatInteraction(true);
@@ -738,6 +758,9 @@ void DocumentViewport::setDocument(Document* doc)
     // Paged and edgeless documents disagree about whether the button exists at
     // all, so a document swap has to re-decide rather than just reposition.
     syncAddPageButton();
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
 }
 
 // ===== PDF source warning banner =====
@@ -1158,6 +1181,9 @@ void DocumentViewport::setCurrentTool(ToolType tool)
     // Switching tools can clear a selection directly (the lasso, object and text
     // cleanup above), which closes the session without any pointer event.
     updateInteractionSessionState();
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
     
     emit toolChanged(tool);
 }
@@ -1169,6 +1195,9 @@ void DocumentViewport::setPenColor(const QColor& color)
     }
     
     m_penColor = color;
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
 }
 
 void DocumentViewport::setPenThickness(qreal thickness)
@@ -1181,6 +1210,9 @@ void DocumentViewport::setPenThickness(qreal thickness)
     }
     
     m_penThickness = thickness;
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
 }
 
 void DocumentViewport::setPenMinStrokeWidth(qreal minWidth)
@@ -1242,6 +1274,9 @@ void DocumentViewport::setMarkerColor(const QColor& color)
         return;
     }
     m_markerColor = color;
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
 }
 
 void DocumentViewport::setMarkerThickness(qreal thickness)
@@ -1253,6 +1288,9 @@ void DocumentViewport::setMarkerThickness(qreal thickness)
         return;
     }
     m_markerThickness = thickness;
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
 }
 
 // ===== Straight Line Mode (Task 2.9) =====
@@ -1277,6 +1315,9 @@ void DocumentViewport::setStraightLineMode(bool enabled)
     }
     
     m_straightLineMode = enabled;
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
     emit straightLineModeChanged(enabled);
 }
 
@@ -1294,6 +1335,9 @@ void DocumentViewport::setObjectInsertMode(ObjectInsertMode mode)
         cancelObjectPointerGesture();
     }
     m_objectInsertMode = mode;
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
     emit objectInsertModeChanged(mode);
 #ifdef SPEEDYNOTE_DEBUG
     qDebug() << "Object insert mode changed to:" << static_cast<int>(mode);
@@ -1657,6 +1701,9 @@ void DocumentViewport::setZoomLevel(qreal zoom)
     }
     
     update();
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
     emit zoomChanged(m_zoomLevel);
     emitScrollFractions();
 }
@@ -3613,6 +3660,31 @@ void DocumentViewport::paintEvent(QPaintEvent* event)
     }
     
     renderCanvas(painter, event->rect());
+
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    if (m_directInkBridge && DirectInkBridge::isDiagnosticHudEnabled()) {
+        const QString badge = m_directInkBridge->statusText();
+        painter.save();
+        painter.resetTransform();
+        QFont f = painter.font();
+        f.setPointSizeF(9.0);
+        f.setBold(true);
+        painter.setFont(f);
+        const QFontMetrics fm(f);
+        const QSize sz = fm.size(Qt::TextSingleLine, badge) + QSize(16, 8);
+        const QRect pill(width() - sz.width() - 12, 12, sz.width(), sz.height());
+        const bool isOn = m_directInkBridge->isActive();
+        const bool isErr = badge.contains(QStringLiteral("ERR"));
+        const QColor bg = isErr ? QColor(190, 40, 40, 210)
+                        : (isOn ? QColor(24, 130, 60, 210) : QColor(160, 100, 20, 200));
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(bg);
+        painter.drawRoundedRect(pill, 6, 6);
+        painter.setPen(Qt::white);
+        painter.drawText(pill, Qt::AlignCenter, badge);
+        painter.restore();
+    }
+#endif
 }
 
 void DocumentViewport::renderCanvas(QPainter& painter, const QRect& dirtyRect)
@@ -4046,6 +4118,9 @@ void DocumentViewport::resizeEvent(QResizeEvent* event)
         updateAddPageButtonGeometry();
         update();
         emitScrollFractions();
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+        syncDirectInkState();
+#endif
         return;
     }
     
@@ -4094,6 +4169,9 @@ void DocumentViewport::resizeEvent(QResizeEvent* event)
     updateTextBoxFormatBarGeometry();
     updateLinkObjectBarGeometry();
     updateAddPageButtonGeometry();
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
 }
 
 void DocumentViewport::mousePressEvent(QMouseEvent* event)
@@ -4841,6 +4919,11 @@ void DocumentViewport::hideEvent(QHideEvent* event)
     if (!m_currentStrokeCache.isNull()) {
         m_currentStrokeCache = QPixmap();
     }
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    if (m_directInkBridge) {
+        m_directInkBridge->deactivate();
+    }
+#endif
     
     QWidget::hideEvent(event);
 }
@@ -4876,6 +4959,9 @@ void DocumentViewport::showEvent(QShowEvent* event)
     QWidget::showEvent(event);
     syncTextBoxFormatBar();
     syncLinkObjectBar();
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
 }
 
 #if defined(Q_OS_ANDROID) || defined(Q_OS_IOS)
@@ -4936,6 +5022,14 @@ void DocumentViewport::leaveEvent(QEvent* event)
 
 void DocumentViewport::tabletEvent(QTabletEvent* event)
 {
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    // Avoid drawing a duplicate Qt stroke while DirectInk owns the active stylus contact,
+    // but never block our own synthetic UnprocessedInput tablet events.
+    if (!m_dispatchingDirectInkUnprocessed && m_directInkBridge && m_directInkBridge->isStrokeInFlight()) {
+        event->accept();
+        return;
+    }
+#endif
     // A mouse press whose release never arrived leaves an armed off-page pan
     // behind, and the mouse-gesture guard further down would then swallow every
     // pen event for the rest of the session. Only a pan that has started
@@ -5070,6 +5164,11 @@ void DocumentViewport::tabletEvent(QTabletEvent* event)
         }
 
         QPointF newPos = SN_EVENT_POS(event);
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+        if (m_directInkBridge && !m_dispatchingDirectInkUnprocessed) {
+            m_directInkBridge->notifyQtStylusHover(newPos);
+        }
+#endif
         
         // Check if stylus is within widget bounds
         // Unlike mouse, tablet doesn't trigger leaveEvent when stylus moves outside
@@ -5302,6 +5401,9 @@ void DocumentViewport::beginZoomGesture(QPointF centerPoint)
     
     // Start timeout timer (fallback for gesture end detection)
     m_gestureTimeoutTimer->start(GESTURE_TIMEOUT_MS);
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
 }
 
 void DocumentViewport::updateZoomGesture(qreal scaleFactor, QPointF centerPoint)
@@ -5413,6 +5515,9 @@ void DocumentViewport::endZoomGesture()
     
     // Preload PDF cache for new zoom level
     preloadPdfCache();
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
 }
 
 void DocumentViewport::beginPanGesture()
@@ -5456,6 +5561,9 @@ void DocumentViewport::beginPanGesture()
     
     // Start timeout timer (fallback for gesture end detection)
     m_gestureTimeoutTimer->start(GESTURE_TIMEOUT_MS);
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
 }
 
 void DocumentViewport::updatePanGesture(QPointF panDelta)
@@ -5686,6 +5794,9 @@ void DocumentViewport::endPanGesture()
     if (m_document && m_document->isEdgeless()) {
         evictDistantTiles();
     }
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    syncDirectInkState();
+#endif
 }
 
 void DocumentViewport::onGestureTimeout()
@@ -23037,3 +23148,312 @@ void DocumentViewport::emitScrollFractions()
     emit horizontalScrollChanged(hFraction);
     emit verticalScrollChanged(vFraction);
 }
+
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+void DocumentViewport::setDirectInkEnabled(bool enabled)
+{
+    if (m_directInkEnabled == enabled) {
+        return;
+    }
+    m_directInkEnabled = enabled;
+    if (!m_directInkEnabled && m_directInkBridge) {
+        m_directInkBridge->deactivate();
+    } else {
+        syncDirectInkState();
+    }
+}
+
+void DocumentViewport::syncDirectInkState()
+{
+    if (!m_directInkBridge) {
+        return;
+    }
+
+    const bool isDrawingTool = (m_currentTool == ToolType::Pen || m_currentTool == ToolType::Marker);
+    const bool isMarker = (m_currentTool == ToolType::Marker);
+
+    DirectInkState state;
+    state.active = m_directInkEnabled
+                && (m_document != nullptr)
+                && isDrawingTool
+                && !m_straightLineMode
+                && !m_inlineEditSession.active
+                && !m_gesture.isActive()
+                && !m_isDrawing;
+    state.isMarker = isMarker;
+    state.penColor = isMarker ? m_markerColor : m_penColor;
+    state.penThicknessDoc = isMarker ? m_markerThickness : m_penThickness;
+    state.zoomLevel = m_zoomLevel;
+
+    m_directInkBridge->syncState(state);
+}
+
+void DocumentViewport::handleDirectInkUnprocessedInput(const DirectInkUnprocessedEvent& ev)
+{
+    static QPointingDevice s_directInkPen(
+        QStringLiteral("DirectInkPen"), 0,
+        QInputDevice::DeviceType::Stylus,
+        QPointingDevice::PointerType::Pen,
+        QInputDevice::Capability::Position | QInputDevice::Capability::Pressure,
+        1, 3);
+    static QPointingDevice s_directInkEraser(
+        QStringLiteral("DirectInkEraser"), 1,
+        QInputDevice::DeviceType::Stylus,
+        QPointingDevice::PointerType::Eraser,
+        QInputDevice::Capability::Position | QInputDevice::Capability::Pressure,
+        1, 3);
+
+    const QPointingDevice* device = ev.isEraser ? &s_directInkEraser : &s_directInkPen;
+
+    QEvent::Type eventType = QEvent::TabletMove;
+    Qt::MouseButtons buttons = Qt::NoButton;
+    Qt::MouseButton changedButton = Qt::NoButton;
+
+    if (ev.isBarrel || ev.isRight) {
+        buttons |= Qt::RightButton;
+    }
+    if (ev.isMiddle) {
+        buttons |= Qt::MiddleButton;
+    }
+
+    switch (ev.type) {
+    case DirectInkUnprocessedEvent::Press:
+        eventType = QEvent::TabletPress;
+        buttons |= Qt::LeftButton;
+        changedButton = Qt::LeftButton;
+        break;
+    case DirectInkUnprocessedEvent::Move:
+        eventType = QEvent::TabletMove;
+        buttons |= Qt::LeftButton;
+        changedButton = Qt::NoButton;
+        break;
+    case DirectInkUnprocessedEvent::Release:
+        eventType = QEvent::TabletRelease;
+        changedButton = Qt::LeftButton;
+        break;
+    case DirectInkUnprocessedEvent::Hover:
+    default:
+        eventType = QEvent::TabletMove;
+        changedButton = (buttons & Qt::RightButton) ? Qt::RightButton
+                      : ((buttons & Qt::MiddleButton) ? Qt::MiddleButton : Qt::NoButton);
+        break;
+    }
+
+    const QPointF localPos = ev.viewportPosDips;
+    const QPointF globalPos = QPointF(mapToGlobal(localPos.toPoint()))
+                            + (localPos - QPointF(localPos.toPoint()));
+
+    QTabletEvent tabletEv(
+        eventType,
+        device,
+        localPos,
+        globalPos,
+        ev.pressure,
+        ev.tiltX,
+        ev.tiltY,
+        0.0f,
+        0.0,
+        0.0f,
+        QApplication::keyboardModifiers(),
+        changedButton,
+        buttons);
+
+    m_dispatchingDirectInkUnprocessed = true;
+    QCoreApplication::sendEvent(this, &tabletEv);
+    m_dispatchingDirectInkUnprocessed = false;
+}
+
+void DocumentViewport::commitDirectInkStrokes(const QVector<DirectInkStrokeData>& strokes)
+{
+    if (!m_document || strokes.isEmpty()) {
+        return;
+    }
+
+    const bool isEdgeless = m_document->isEdgeless();
+    const qreal decimateDocThreshold = MIN_SCREEN_DISTANCE / qMax(0.1, m_zoomLevel);
+    const qreal decimateDocThresholdSq = decimateDocThreshold * decimateDocThreshold;
+
+    QRect dirtyViewportRect;
+    bool committedAny = false;
+    int committedCount = 0;
+
+    for (const DirectInkStrokeData& rawStroke : strokes) {
+        if (rawStroke.points.isEmpty()) {
+            continue;
+        }
+
+        const QPointF firstVpPos = rawStroke.points.first().viewportPosDips;
+        if (pointerOverViewportWidget(firstVpPos)) {
+            continue;
+        }
+
+        const bool useMarker = rawStroke.isMarker || (m_currentTool == ToolType::Marker);
+        const QColor strokeColor = useMarker ? m_markerColor : m_penColor;
+        const qreal baseThickness = useMarker ? m_markerThickness : m_penThickness;
+        const qreal minPressure = useMarker
+            ? 1.0
+            : ((baseThickness > 0.0) ? qBound(0.1, m_penMinStrokeWidth / baseThickness, 1.0) : 0.1);
+
+        if (isEdgeless) {
+            VectorStroke stroke;
+            stroke.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            stroke.color = strokeColor;
+            stroke.baseThickness = baseThickness;
+            stroke.points.reserve(rawStroke.points.size());
+
+            const int totalPts = rawStroke.points.size();
+            for (int i = 0; i < totalPts; ++i) {
+                const DirectInkSample& sample = rawStroke.points[i];
+                const QPointF docPos = viewportToDocument(sample.viewportPosDips);
+                const qreal effectivePressure = useMarker ? 1.0 : qBound(minPressure, sample.pressure, 1.0);
+
+                if (!stroke.points.isEmpty() && i < totalPts - 1) {
+                    const QPointF delta = docPos - stroke.points.last().pos;
+                    if (delta.x() * delta.x() + delta.y() * delta.y() < decimateDocThresholdSq) {
+                        if (!useMarker && effectivePressure > stroke.points.last().pressure) {
+                            stroke.points.last().pressure = effectivePressure;
+                        }
+                        continue;
+                    }
+                }
+
+                StrokePoint pt;
+                pt.pos = docPos;
+                pt.pressure = effectivePressure;
+                pt.timestamp = sample.timestampMs;
+                stroke.points.append(pt);
+            }
+
+            if (stroke.points.isEmpty()) {
+                continue;
+            }
+
+            stroke.updateBoundingBox();
+            const auto addedStrokes = addStrokeToEdgelessTiles(stroke, m_edgelessActiveLayerIndex);
+            if (!addedStrokes.isEmpty()) {
+                UndoAction undoAction;
+                undoAction.type = UndoAction::AddStroke;
+                undoAction.layerIndex = m_edgelessActiveLayerIndex;
+                for (const auto& pair : addedStrokes) {
+                    UndoAction::StrokeSegment seg;
+                    seg.tileCoord = pair.first;
+                    seg.stroke = pair.second;
+                    undoAction.segments.append(seg);
+                    m_ocrDirtyTiles.insert(pair.first);
+                }
+                pushUndoAction(undoAction);
+                emit strokesChanged();
+                committedAny = true;
+                ++committedCount;
+
+                const QPointF vpTopLeft = documentToViewport(stroke.boundingBox.topLeft());
+                const QPointF vpBottomRight = documentToViewport(stroke.boundingBox.bottomRight());
+                const int pad = qCeil(baseThickness * 2.0 * m_zoomLevel) + 8;
+                const QRect strokeVpRect = QRectF(vpTopLeft, vpBottomRight)
+                                               .normalized()
+                                               .adjusted(-pad, -pad, pad, pad)
+                                               .toAlignedRect()
+                                               .intersected(rect());
+                dirtyViewportRect = dirtyViewportRect.isNull()
+                    ? strokeVpRect
+                    : dirtyViewportRect.united(strokeVpRect);
+            }
+            continue;
+        }
+
+        // Paged mode
+        const PageHit firstHit = viewportToPage(firstVpPos);
+        if (!firstHit.valid()) {
+            continue;
+        }
+
+        Page* page = m_document->page(firstHit.pageIndex);
+        if (!page) {
+            continue;
+        }
+        VectorLayer* layer = page->activeLayer();
+        if (!layer || layer->locked) {
+            continue;
+        }
+
+        const QPointF pageOrigin = pagePosition(firstHit.pageIndex);
+
+        VectorStroke stroke;
+        stroke.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        stroke.color = strokeColor;
+        stroke.baseThickness = baseThickness;
+        stroke.points.reserve(rawStroke.points.size());
+
+        const int totalPts = rawStroke.points.size();
+        for (int i = 0; i < totalPts; ++i) {
+            const DirectInkSample& sample = rawStroke.points[i];
+            const QPointF docPos = viewportToDocument(sample.viewportPosDips);
+            const QPointF pagePt = docPos - pageOrigin;
+            const qreal effectivePressure = useMarker ? 1.0 : qBound(minPressure, sample.pressure, 1.0);
+
+            if (!stroke.points.isEmpty() && i < totalPts - 1) {
+                const QPointF delta = pagePt - stroke.points.last().pos;
+                if (delta.x() * delta.x() + delta.y() * delta.y() < decimateDocThresholdSq) {
+                    if (!useMarker && effectivePressure > stroke.points.last().pressure) {
+                        stroke.points.last().pressure = effectivePressure;
+                    }
+                    continue;
+                }
+            }
+
+            StrokePoint pt;
+            pt.pos = pagePt;
+            pt.pressure = effectivePressure;
+            pt.timestamp = sample.timestampMs;
+            stroke.points.append(pt);
+        }
+
+        if (stroke.points.isEmpty()) {
+            continue;
+        }
+
+        stroke.updateBoundingBox();
+        layer->addStroke(stroke);
+        m_document->markPageDirty(firstHit.pageIndex);
+        pushPageStrokeUndo(firstHit.pageIndex, UndoAction::AddStroke, stroke, page->activeLayerIndex);
+        committedAny = true;
+        ++committedCount;
+        qInfo() << "[DirectInk] Committed" << (useMarker ? "Marker" : "Pen")
+                << "stroke -> page" << firstHit.pageIndex
+                << "pts=" << stroke.points.size()
+                << "vp0=" << firstVpPos
+                << "vpEnd=" << rawStroke.points.last().viewportPosDips
+                << "viewportSize=" << size();
+
+        const QPointF vpTopLeft = documentToViewport(stroke.boundingBox.topLeft() + pageOrigin);
+        const QPointF vpBottomRight = documentToViewport(stroke.boundingBox.bottomRight() + pageOrigin);
+        const int pad = qCeil(baseThickness * 2.0 * m_zoomLevel) + 8;
+        const QRect strokeVpRect = QRectF(vpTopLeft, vpBottomRight)
+                                       .normalized()
+                                       .adjusted(-pad, -pad, pad, pad)
+                                       .toAlignedRect()
+                                       .intersected(rect());
+        dirtyViewportRect = dirtyViewportRect.isNull()
+            ? strokeVpRect
+            : dirtyViewportRect.united(strokeVpRect);
+    }
+
+    if (committedAny) {
+        if (m_directInkBridge) {
+            m_directInkBridge->recordCommittedStrokes(committedCount);
+        }
+        // Repaint synchronously BEFORE emitting documentModified() so Qt's GDI
+        // backing store gets the dry pixels immediately with minimal latency.
+        if (!dirtyViewportRect.isEmpty()) {
+            repaint(dirtyViewportRect);
+        } else {
+            repaint();
+        }
+        emit documentModified();
+        // Refresh diagnostic pill only when the opt-in HUD is enabled.
+        if (DirectInkBridge::isDiagnosticHudEnabled()) {
+            update(QRect(qMax(0, width() - 340), 0, 340, 44));
+        }
+    }
+}
+#endif // SPEEDYNOTE_HAS_DIRECTINK

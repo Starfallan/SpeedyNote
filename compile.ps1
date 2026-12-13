@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$arm64,      # Build for ARM64 Windows (Snapdragon)
     [switch]$old,        # Build for older x86_64 CPUs (SSE3/SSSE3)
     [switch]$legacy,     # Alias for -old
@@ -309,6 +309,9 @@ if ($qt5) {
 }
 if ($win32) {
     $qtPathCmake = $qtSdkPath -replace '\\', '/'
+    $cmakeArgs += "-DQT_PATH=$qtPathCmake"
+} else {
+    $qtPathCmake = $toolchainPath -replace '\\', '/'
     $cmakeArgs += "-DQT_PATH=$qtPathCmake"
 }
 

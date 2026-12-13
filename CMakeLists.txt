@@ -12,6 +12,7 @@ option(ENABLE_DEBUG_OUTPUT "Enable verbose debug output (qDebug prints)" OFF)
 option(SPEEDYNOTE_ENABLE_PDF_BENCHMARK "Build the opt-in desktop PDF benchmark entry point" OFF)
 option(ENABLE_SANITIZERS "Enable AddressSanitizer + LeakSanitizer for memory debugging" OFF)
 option(SPEEDYNOTE_ENABLE_WINDOWS_INK_OCR "Enable Windows Ink handwriting recognition (requires Windows 10 1703+)" OFF)
+option(SPEEDYNOTE_ENABLE_DIRECTINK "Enable Windows DirectInk low-latency wet-ink bridge (default ON on 64-bit Qt6 Windows; override with SPEEDYNOTE_DIRECTINK=0/1)" OFF)
 option(SPEEDYNOTE_ENABLE_MLKIT_INK_OCR "Enable ML Kit Digital Ink OCR (Android/iOS)" OFF)
 option(SPEEDYNOTE_ENABLE_VISION_OCR "Enable Apple Vision OCR (macOS)" OFF)
 option(SPEEDYNOTE_ENABLE_PADDLE_OCR "Enable PaddleOCR raster OCR (Linux, via vendored ONNX Runtime)" OFF)
@@ -159,10 +160,12 @@ if(WIN32)
     endif()
     # Poppler removed - using MuPDF exclusively for PDF rendering
 
-    # Auto-enable Windows Ink OCR on 64-bit Qt6 Windows builds
+    # Auto-enable Windows Ink OCR and DirectInk low-latency wet-ink bridge on 64-bit Qt6 Windows builds
     if(NOT USE_QT5 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(SPEEDYNOTE_ENABLE_WINDOWS_INK_OCR ON CACHE BOOL "" FORCE)
+        set(SPEEDYNOTE_ENABLE_DIRECTINK ON CACHE BOOL "" FORCE)
         message(STATUS "Windows Ink OCR: ENABLED (64-bit Qt6 Windows)")
+        message(STATUS "Windows DirectInk: ENABLED (64-bit Qt6 Windows, default ON; toggle in Stylus settings or SPEEDYNOTE_DIRECTINK=0/1)")
     else()
         message(STATUS "Windows Ink OCR: DISABLED (requires 64-bit Qt6)")
     endif()
@@ -1087,6 +1090,17 @@ elseif(OHOS)
     )
 endif()
 
+# Windows-specific utilities (DirectInk low-latency wet-ink bridge)
+set(WINDOWS_PLATFORM_SOURCES "")
+if(WIN32 AND SPEEDYNOTE_ENABLE_DIRECTINK)
+    set(WINDOWS_PLATFORM_SOURCES
+        source/windows/DirectInkBridge.cpp
+    )
+    # C++/WinRT headers require C++20
+    set_source_files_properties(source/windows/DirectInkBridge.cpp
+        PROPERTIES COMPILE_OPTIONS "-std=c++20")
+endif()
+
 # Android-specific utilities and UI
 set(ANDROID_PLATFORM_SOURCES "")
 if(ANDROID)
@@ -1220,6 +1234,7 @@ set(APP_SOURCES
     ${BATCH_SOURCES}
     ${CLI_SOURCES}
     ${PLATFORM_SOURCES}
+    ${WINDOWS_PLATFORM_SOURCES}
     ${ANDROID_PLATFORM_SOURCES}
     ${IOS_PLATFORM_SOURCES}
     ${MACOS_PLATFORM_SOURCES}
@@ -1477,6 +1492,13 @@ if(WIN32)
     if(SPEEDYNOTE_ENABLE_WINDOWS_INK_OCR)
         target_compile_definitions(speedynote PRIVATE SPEEDYNOTE_HAS_WINDOWS_INK)
         list(APPEND PLATFORM_LIBS windowsapp)
+    endif()
+    if(SPEEDYNOTE_ENABLE_DIRECTINK)
+        target_compile_definitions(speedynote PRIVATE SPEEDYNOTE_HAS_DIRECTINK)
+        list(APPEND PLATFORM_LIBS d3d11 dcomp dwmapi ole32)
+        if(NOT SPEEDYNOTE_ENABLE_WINDOWS_INK_OCR)
+            list(APPEND PLATFORM_LIBS windowsapp)
+        endif()
     endif()
     target_link_libraries(speedynote ${PLATFORM_LIBS})
 

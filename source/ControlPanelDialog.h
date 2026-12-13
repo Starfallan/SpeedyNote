@@ -140,6 +140,7 @@ private:
     QLabel *stylusButtonALabel = nullptr;
     QLabel *stylusButtonBLabel = nullptr;
     QCheckBox *stylusContactAnimationCheckbox = nullptr;
+    QCheckBox *directInkCheckbox = nullptr;
     void createStylusTab();
     void detectStylusButton(bool isButtonA);
 };

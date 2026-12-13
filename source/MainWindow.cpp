@@ -4561,6 +4561,9 @@ void MainWindow::connectPerViewportSignals(DocumentViewport* vp)
     connect(vp, &DocumentViewport::addPageRequested,
             this, &MainWindow::handleAddPageRequest,
             Qt::UniqueConnection);
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    vp->setDirectInkEnabled(m_directInkEnabled);
+#endif
 }
 
 void MainWindow::refreshDestinationAfterImport(DocumentViewport* destVp, int destIndex)
@@ -5851,6 +5854,18 @@ void MainWindow::loadStylusButtonSettings() {
     m_stylusContactAnimationDisabled =
         settings.value("stylus/disableContactAnimation", false).toBool();
 
+    // Windows DirectInk low-latency wet ink: enabled by default on 64-bit Qt6 Windows
+    // (SPEEDYNOTE_DIRECTINK=0/1 overrides for troubleshooting / A/B testing).
+    m_directInkEnabled = settings.value("stylus/directInkEnabled", true).toBool();
+    {
+        const QByteArray envRaw = qgetenv("SPEEDYNOTE_DIRECTINK").trimmed().toLower();
+        if (envRaw == "0" || envRaw == "false" || envRaw == "off" || envRaw == "no") {
+            m_directInkEnabled = false;
+        } else if (envRaw == "1" || envRaw == "true" || envRaw == "on" || envRaw == "yes") {
+            m_directInkEnabled = true;
+        }
+    }
+
     const int aMode = settings.value("stylus/buttonA/mode", static_cast<int>(StylusButtonMode::Hold)).toInt();
     const int bMode = settings.value("stylus/buttonB/mode", static_cast<int>(StylusButtonMode::Hold)).toInt();
     m_stylusButtonAMode = (aMode >= 0 && aMode <= modeMax) ? static_cast<StylusButtonMode>(aMode)
@@ -5884,6 +5899,24 @@ void MainWindow::saveStylusButtonSettings() {
     settings.setValue("stylus/buttonA/qtButton", static_cast<int>(m_stylusButtonAQt));
     settings.setValue("stylus/buttonB/qtButton", static_cast<int>(m_stylusButtonBQt));
     settings.setValue("stylus/disableContactAnimation", m_stylusContactAnimationDisabled);
+    settings.setValue("stylus/directInkEnabled", m_directInkEnabled);
+}
+
+void MainWindow::setDirectInkEnabled(bool enabled) {
+    m_directInkEnabled = enabled;
+    saveStylusButtonSettings();
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    if (m_splitViewManager) {
+        m_splitViewManager->forEachTabManager([enabled](TabManager* tm, SplitViewManager::Pane) {
+            if (!tm) return;
+            for (int i = 0; i < tm->tabCount(); ++i) {
+                if (DocumentViewport* vp = tm->viewportAt(i)) {
+                    vp->setDirectInkEnabled(enabled);
+                }
+            }
+        });
+    }
+#endif
 }
 
 void MainWindow::setStylusContactAnimationDisabled(bool disabled) {

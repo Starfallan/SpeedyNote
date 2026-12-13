@@ -55,6 +55,11 @@ class InlineTextBoxEditor;
 class LinkObjectBar;
 class OcrTextObject;
 class TextBoxFormatBar;
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+class DirectInkBridge;
+struct DirectInkStrokeData;
+struct DirectInkUnprocessedEvent;
+#endif
 
 // ============================================================================
 // UndoAction - Unified undo action for both paged and edgeless modes
@@ -5729,4 +5734,18 @@ private:
      * @return Min zoom to ensure at most ~9 tiles (3x3 worst case) are visible.
      */
     qreal minZoomForEdgeless() const;
+
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+public:
+    void setDirectInkEnabled(bool enabled);
+    bool isDirectInkEnabled() const { return m_directInkEnabled; }
+
+private:
+    DirectInkBridge* m_directInkBridge = nullptr;
+    bool m_directInkEnabled = true;
+    bool m_dispatchingDirectInkUnprocessed = false;
+    void syncDirectInkState();
+    void commitDirectInkStrokes(const QVector<DirectInkStrokeData>& strokes);
+    void handleDirectInkUnprocessedInput(const DirectInkUnprocessedEvent& ev);
+#endif
 };

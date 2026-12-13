@@ -2278,6 +2278,33 @@ void ControlPanelDialog::createStylusTab() {
     layout->addWidget(stylusContactAnimationCheckbox);
 #endif
 
+    // --- Windows DirectInk low-latency inking ---
+    QLabel *directInkSectionLabel = new QLabel(tr("Low-Latency Inking (DirectInk)"), stylusTab);
+    directInkSectionLabel->setStyleSheet("font-weight: bold; font-size: 14px;");
+    layout->addSpacing(8);
+    layout->addWidget(directInkSectionLabel);
+
+    directInkCheckbox = new QCheckBox(
+        tr("Use Windows DirectInk for low-latency pen and marker rendering"),
+        stylusTab);
+    directInkCheckbox->setChecked(mainWindowRef->isDirectInkEnabled());
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    layout->addWidget(directInkCheckbox);
+
+    QLabel *directInkNote = new QLabel(
+        tr("Uses Windows DirectComposition for hardware-accelerated wet ink with lower "
+           "stylus latency. Turn this off if you encounter pen rendering or overlay issues."),
+        stylusTab);
+    directInkNote->setWordWrap(true);
+    directInkNote->setStyleSheet("color: gray; font-size: 10px;");
+    layout->addWidget(directInkNote);
+#else
+    directInkCheckbox->setChecked(false);
+    directInkCheckbox->setEnabled(false);
+    directInkCheckbox->setToolTip(tr("Only available on 64-bit Windows."));
+    layout->addWidget(directInkCheckbox);
+#endif
+
     // --- Apply immediately ---
     connect(stylusButtonMappingCheckbox, &QCheckBox::toggled, this, [this](bool checked) {
         mainWindowRef->setStylusButtonMappingEnabled(checked);
@@ -2285,6 +2312,11 @@ void ControlPanelDialog::createStylusTab() {
     connect(stylusContactAnimationCheckbox, &QCheckBox::toggled, this, [this](bool checked) {
         mainWindowRef->setStylusContactAnimationDisabled(checked);
     });
+#ifdef SPEEDYNOTE_HAS_DIRECTINK
+    connect(directInkCheckbox, &QCheckBox::toggled, this, [this](bool checked) {
+        mainWindowRef->setDirectInkEnabled(checked);
+    });
+#endif
     connect(stylusButtonAToolCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this](int index) { mainWindowRef->setStylusButtonActionA(index); });
     connect(stylusButtonBToolCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),

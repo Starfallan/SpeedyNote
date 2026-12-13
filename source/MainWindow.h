@@ -166,6 +166,9 @@ public:
     bool isStylusContactAnimationDisabled() const { return m_stylusContactAnimationDisabled; }
     void setStylusContactAnimationDisabled(bool disabled);
 
+    bool isDirectInkEnabled() const { return m_directInkEnabled; }
+    void setDirectInkEnabled(bool enabled);
+
     // Scroll-bar placement settings (Plan SB4); delegate to SplitViewManager.
     // Page-axis (vertical) bar: false = left edge, true = right edge.
     bool scrollBarVerticalOnRight() const;
@@ -995,6 +998,7 @@ private:
     // off per window through SetWindowFeedbackSetting, which is what this flag
     // drives; other platforms ignore it.
     bool m_stylusContactAnimationDisabled = false;
+    bool m_directInkEnabled = true;
 
     // Button A / B configuration.
     ToolType m_stylusButtonATool = ToolType::Eraser;

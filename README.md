@@ -22,6 +22,32 @@
 
 ---
 
+## Enhancements Over Upstream
+
+Compared with upstream `alpha-liu-01/SpeedyNote`, this fork adds the following performance, rendering, and stylus-experience improvements:
+
+### Windows Native Low-Latency Inking (DirectInk)
+- **Hardware-accelerated wet ink (default ON on 64-bit Qt6 Windows)**: Integrates Microsoft native DirectInk (`IInkDesktopHost` + `IInkPresenterDesktop` + DirectComposition + Custom Drying) for Pen and Marker tools, substantially reducing stylus latency while keeping flicker-free wet-to-dry handoff into SpeedyNote's vector layers.
+- **Full desktop integration**: Supports Split View multi-pane inking, stylus barrel/side buttons, hardware tail eraser, automatic geometric exclusion of floating action bars/overlays, and automatic GPU device-lost recovery across sleep/wake.
+- **Live toggle**: Configurable in **Settings → Stylus → Low-Latency Inking (DirectInk)** (also overrideable via `SPEEDYNOTE_DIRECTINK=0/1`).
+
+### High-DPI PDF Rendering & Live Pan/Scroll Optimization
+- **Pixel-budget PDF tiling (no 300 DPI blanking)**: Switches smoothly between whole-page and tiled region rendering using a 32 MP page pixel budget instead of a fixed DPI ceiling, keeping high-zoom views and large-format sheets (A1/A0) crisp without blanking, with accurate dark-mode image mask alignment.
+- **Live PDF loading during held pan gestures**: Continuously loads and composites newly exposed PDF strips while a pan/scroll gesture is held, avoiding blank gaps until finger release.
+- **Circular pan frame & reduced raster copying**: Reuses pan snapshots via circular pixel storage and non-overlapping incremental strips aligned to physical pixels, cutting redundant copies and composition work.
+- **Bounded demand scheduling & adaptive caching**: Schedules visible-demand renders with bounded concurrency and request deduplication, reuses bounded region display lists, performs SIMD dark-mode image processing on worker threads, prefetches one page/screen ahead, retains return-scroll cache, and protects visible / lazy-loaded PDF pages during cache eviction.
+
+### Edgeless Canvas Live Panning & Async Tile Pipeline
+- **Live edgeless rendering while panning**: Renders and composites incoming edgeless tiles during held pan gestures with stable tile boundaries during incremental movement.
+- **Asynchronous tile pipeline & adaptive memory budgets**: Moves edgeless tile work onto an async pipeline that composites completed tiles directly into the active pan frame under adaptive memory budgets.
+
+### Stylus & Workflow Improvements
+- **Stylus side-button tool mapping**: Maps barrel buttons A/B independently to any tool with **Hold**, **Toggle**, and **One-shot** modes, physical button detection, A/B swap, and refined mid-stroke / selection-handoff behavior.
+- **Windows pen contact ripple toggle**: Optional setting in **Settings → Stylus** to suppress Windows' pen-tip tap ripples via `SetWindowFeedbackSetting` while preserving finger touch feedback and side-button hover hints.
+- **Universal Paste & Rectangle Lasso**: `Ctrl+V` works from any tool with timestamp-arbitrated internal/system clipboard switching; adds optional rectangle marquee lasso mode alongside freeform lasso and smoother post-lasso pen input.
+
+---
+
 ## Why SpeedyNote?
 
 | The Problem                                        | SpeedyNote's Solution                                         |
